@@ -1,0 +1,83 @@
+{
+  "books": {
+    "answers_sha256": "4293fb00fa6e4b97e133baffaa24046de352ab5d24ed694ba781c650a0ac1393",
+    "features": 2327079,
+    "hints_per_pass": 48578923,
+    "lookups": 470031142,
+    "page_splits": 2978193,
+    "path": "merci/amazon_Books_test_filtered.txt",
+    "queries": 6441413,
+    "sha256": "75090806380034b5625523ffa3e14c3eda3a6c53c32b33177ff25535ba84fb97",
+    "table_offset_in_page": 2176
+  },
+  "clothing": {
+    "answers_sha256": "37f5e803dcdd125069b2b0a6363f9ce420c03a840bb57b515d3bdd1c4a6315c7",
+    "features": 916617,
+    "hints_per_pass": 6504435,
+    "lookups": 67702560,
+    "page_splits": 0,
+    "path": "merci/amazon_Clothing_Shoes_and_Jewelry_test_filtered.txt",
+    "queries": 825225,
+    "sha256": "53ee32748086f4e38eb41519f870dbed4538a1a54b380fab7d7a9b7292b4033d",
+    "table_offset_in_page": 1536
+  },
+  "d128-m16": {
+    "answers_sha256": "549d0a4531a9c432d5f700c70dbe52d5038a82149bfff808edfc5b1b8147034f",
+    "path": "hnsw/hnsw_d128_n1000000_m16",
+    "queries": 100000,
+    "sha256": "cc4fc484f956cdbbc6cbaad81cd74f1e0a0b1acaa360e8fb741fd2ab42ea77e2"
+  },
+  "d128-m32": {
+    "answers_sha256": "4e0b5d3ca1b2a7afffe956fe43e57c0f9b0c84edf0783748f4f3b072c17789d8",
+    "path": "hnsw/hnsw_d128_n1000000_m32",
+    "queries": 100000,
+    "sha256": "d8e5f0acf39e451688d19dda669c7428ef7981699918518376cee7e4ba5eb7aa"
+  },
+  "d128-m48": {
+    "answers_sha256": "e7e749a6265ba4ba100f1a6559bf07bdad1026cebcb56a2e90a7f778c292d2a5",
+    "path": "hnsw/hnsw_d128_n1000000_m48",
+    "queries": 100000,
+    "sha256": "c9b0e013803aee3b9815d2ebb108573a33a813d9942d49ad29cfe9ec52c78ca9"
+  },
+  "d128-m64": {
+    "answers_sha256": "ffbd429e56499c8b2015ac2bda8ca31f2111ede56836183eba8e401d5de73f2e",
+    "path": "hnsw/hnsw_d128_n1000000_m64",
+    "queries": 100000,
+    "sha256": "0e0c350d262b0077b426265072c85b1a34bdd9a4c71ca69e50da1b1380d50577"
+  },
+  "d256-m16": {
+    "answers_sha256": "5ec49ea553385459ec9b6e72db4ce1ad8e762e10f12cbbf93e1f8d99ef10cb90",
+    "path": "hnsw/hnsw_d256_n1000000_m16",
+    "queries": 100000,
+    "sha256": "8f0f8e97d202a33899af347c017d3867842091379ee5b26efbf11ba743c2196c"
+  },
+  "d256-m32": {
+    "answers_sha256": "fdd9618bd073a9d5bb732193ea6d3cfafd664be287ae8784c263acc5754b3c53",
+    "path": "hnsw/hnsw_d256_n1000000_m32",
+    "queries": 100000,
+    "sha256": "0d383fec862b61d2e2a0a5f4c8b559357044a59dcab0cf797989b0794cc70e60"
+  },
+  "d256-m48": {
+    "answers_sha256": "71333c26296108ccb92903f5a3a83bc9f57486e1b7289aef30dd731ad94c7d17",
+    "path": "hnsw/hnsw_d256_n1000000_m48",
+    "queries": 100000,
+    "sha256": "e1686b1d2b32dbb541adf65dbc8dd089d6c8a633600afb5af2ac30d30b2c29e7"
+  },
+  "d256-m64": {
+    "answers_sha256": "6daf355c82bfe23d0bbd01e5f818be186bbc26e057c9864281aa0384032743dc",
+    "path": "hnsw/hnsw_d256_n1000000_m64",
+    "queries": 100000,
+    "sha256": "782c1f60ecb513b563dd361379598d60abf77a96aec3ba70cdf6d0b0d381332f"
+  },
+  "kitchen": {
+    "answers_sha256": "32baa526239670d26018445f2a7c2861dfd84df4b22937cd91e6e05231ce3bcd",
+    "features": 1016319,
+    "hints_per_pass": 17692803,
+    "lookups": 115878411,
+    "page_splits": 1087801,
+    "path": "merci/amazon_Home_and_Kitchen_test_filtered.txt",
+    "queries": 2248929,
+    "sha256": "fc86e3edfbdfb01c66ad797e8e01bde03348d287a10e0606b36071fb46b33da6",
+    "table_offset_in_page": 2176
+  }
+}

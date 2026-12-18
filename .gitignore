@@ -1,0 +1,16 @@
+# Keep asset documentation, scripts, checksums and workload definitions.
+/assets/**
+!/assets/**/
+!/assets/**/README.md
+!/assets/**/*.py
+!/assets/**/*.sh
+!/assets/**/SHA256SUMS
+!/assets/**/*.json
+!/assets/ycsb/workloads/*
+
+# Generated builds, results and Python caches.
+/build/
+/results/
+/result-rev-*/
+__pycache__/
+*.pyc
