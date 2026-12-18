@@ -1,0 +1,17 @@
+../hardware/common/include/types.sv
+unit/behavioral_ip.sv
+../hardware/common/prefetch/wppp_lut.sv
+../hardware/common/prefetch/wppp_hb_req.sv
+../hardware/common/prefetch/wppp_hb_resp.sv
+../hardware/common/prefetch/wppp_filter_check.sv
+../hardware/common/prefetch/wppp_ncp.sv
+../hardware/common/prefetch/wpprefetch_rw_pipe_v2.sv
+../hardware/common/axi_arbiter/axi_arbiter.sv
+../hardware/common/hot_page_push/hot_page_push.sv
+models/fifo_hppb_fifo_1941_tnj5xfy.v
+models/fifo_hppb.v
+axi/mux_tree.sv
+axi/mux_engines_tb.sv
+axi/mux_response_tb.sv
+axi/mux_cxl_write_tb.sv
+axi/mux_cxl_read_tb.sv

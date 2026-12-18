@@ -1,0 +1,16 @@
+../hardware/common/include/types.sv
+unit/behavioral_ip.sv
+../hardware/common/prefetch/wppp_atc_config.sv
+../hardware/common/prefetch/wppp_atc_sdp_ram.sv
+../hardware/common/prefetch/wppp_translation_cache_bank.sv
+../hardware/common/prefetch/wppp_translation_cache.sv
+../hardware/common/prefetch/wppp_translation_stage.sv
+../hardware/common/prefetch/wppp_stats_cdc.sv
+../hardware/common/prefetch/wppp_csr_snapshot.sv
+../hardware/common/prefetch/wppp_lut.sv
+../hardware/common/prefetch/wppp_hb_req.sv
+../hardware/common/prefetch/wppp_hb_resp.sv
+../hardware/common/prefetch/wppp_filter_check.sv
+../hardware/common/prefetch/wppp_ncp.sv
+../hardware/common/prefetch/wpprefetch_rw_pipe_v2.sv
+unit/wppp_tb.sv
