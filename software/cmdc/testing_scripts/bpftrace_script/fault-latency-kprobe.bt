@@ -1,0 +1,56 @@
+#!/usr/bin/env bpftrace
+/* Time completed migration_entry_wait calls for the supplied process TGID.
+ * The legacy "minor" map key is retained for archived result parsers.
+ * USAGE: bpftrace fault-latency-kprobe.bt REDIS_PID
+ */
+BEGIN
+{
+  printf("Tracing page fault latency for PID %d ... Ctrl-C to end.\n", $1);
+}
+
+kprobe:migration_entry_wait
+/ pid == $1 /
+{
+  @ts[tid] = nsecs;
+}
+
+kretprobe:migration_entry_wait
+/ pid == $1 && @ts[tid] /
+{
+  $dt_ns = nsecs - @ts[tid];
+  $type = "minor";
+
+  // aggregate
+  @lat[$type]  = hist($dt_ns / 1000);    // microseconds histogram
+  @count[$type] = count();
+  @max_us[$type] = max($dt_ns / 1000);
+
+  // Optional per-fault line (comment out if too chatty):
+  // printf("%s %s fault: %d us\n", comm, $type, $dt_ns/1000);
+
+  // Optional: capture stacks for slow faults (>50ms)
+  if ($dt_ns > 50*1000*1000) {
+    printf("Slow %s fault (%d us) in %s pid=%d tid=%d\n",
+           $type, $dt_ns/1000, comm, pid, tid);
+    print(ustack());
+    print(kstack());
+  }
+  @avg_minor = avg($dt_ns / 1000);
+
+  delete(@ts[tid]);
+}
+
+END
+{
+  printf("\nLatency histograms (us):\n");
+  print(@lat);
+
+  printf("\nCounts by type:\n");
+  print(@count);
+
+  printf("\nMax latency observed (us):\n");
+  print(@max_us);
+
+  printf("\nAverage minor fault (us):\n");
+  print(@avg_minor);
+}
