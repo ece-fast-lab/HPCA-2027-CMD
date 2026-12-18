@@ -1,0 +1,236 @@
+Subject: [PATCH 04/11] streaming remap
+
+Add the asynchronous provider API, wait for each pair and remap it in submission order.
+
+diff --git a/include/linux/migrate_copy.h b/include/linux/migrate_copy.h
+index 51902597de040ad4135bbc0514d2dfac5207eaa2..d5ade47e04614a394ae2419f8f5c691250cdeb13 100644
+--- a/include/linux/migrate_copy.h
++++ b/include/linux/migrate_copy.h
+@@ -8,6 +8,7 @@
+ struct folio;
+ struct module;
+ struct migrate_copy_ops;
++
+ #define MIGRATE_COPY_MAX_PAIRS 512
+ #define MIGRATE_COPY_CXL_MEM  (1U << 0)
+ #define MIGRATE_COPY_CXL_CSR  (1U << 1)
+@@ -23,6 +24,8 @@ struct migrate_copy_pair {
+ 
+ /* Allocated before unmapping; immutable pairs while the device owns them. */
+ struct migrate_copy_batch {
++	const struct migrate_copy_ops *ops;
++	void *private;
+ 	unsigned int mode;
+ 	int reason;
+ 	unsigned int nr;
+@@ -31,10 +34,37 @@ struct migrate_copy_batch {
+ 	struct migrate_copy_pair pairs[MIGRATE_COPY_MAX_PAIRS];
+ };
+ 
++struct migrate_copy_ops {
++	struct module *owner;
++	/* Backend bits accepted by this provider. */
++	unsigned int mask;
++	/* Failure must release private resources; no DMA may have been issued. */
++	int (*prepare)(struct migrate_copy_batch *batch);
++	/* Record partial submission failures in private state for wait(). */
++	void (*submit)(struct migrate_copy_batch *batch);
++	/*
++	 * On every return, including error, DMA can no longer access this pair.
++	 * Release its streaming DMA mappings before returning: the caller may
++	 * immediately remap the destination and free the source folio.
++	 * Return zero only when all bytes are copied and visible to the CPU.
++	 * A timeout without proven DMA quiescence MUST NOT return to the caller.
++	 */
++	int (*wait)(struct migrate_copy_batch *batch, unsigned int index);
++	/*
++	 * Drain outstanding work before releasing mappings and storage. Folios
++	 * for pairs already waited on may have been freed; do not access them.
++	 */
++	void (*release)(struct migrate_copy_batch *batch);
++};
++
++int migrate_copy_register(const struct migrate_copy_ops *ops);
++void migrate_copy_unregister(const struct migrate_copy_ops *ops);
++
+ struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason);
+ int migrate_copy_add(struct migrate_copy_batch *batch, struct folio *dst,
+ 		     struct folio *src);
+ void migrate_copy_submit(struct migrate_copy_batch *batch);
++int migrate_copy_wait(struct migrate_copy_batch *batch, unsigned int index);
+ void migrate_copy_finish(struct migrate_copy_batch *batch);
+ void migrate_copy_release(struct migrate_copy_batch *batch);
+ 
+diff --git a/mm/migrate.c b/mm/migrate.c
+index c214d1f893e55019cabf9b88d456c533b222b62b..b7bda565c8f2b790e773f24368b484947e00a06a 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -2629,7 +2629,8 @@ static int sliced_remap(struct migrate_pages_stats *stats, int *nr_failed,
+ 		nr_pages = folio_nr_pages(src);
+ 		is_thp = folio_test_large(src) && folio_test_pmd_mappable(src);
+ 
+-		rc = copy->pairs[index++].status;
++		/* Completion releases DMA ownership before either folio is freed. */
++		rc = migrate_copy_wait(copy, index++);
+ 		if (!rc && (copy->mode & OFFLOAD_COPY_BATCH_FPGA_DEBUG)) {
+ 			void *p_src = kmap_local_folio(src, 0);
+ 			void *p_dst = kmap_local_folio(dst, 0);
+diff --git a/mm/migrate_copy.c b/mm/migrate_copy.c
+index d93d294ec117d0197a6956c86e3b6cdb236ae8bf..51a9871f79c3021627fefc5b728bc0eb7174e32c 100644
+--- a/mm/migrate_copy.c
++++ b/mm/migrate_copy.c
+@@ -11,6 +11,9 @@
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
++static DEFINE_SPINLOCK(copy_provider_lock);
++static const struct migrate_copy_ops *copy_providers[3];
++
+ static atomic64_t cpu_pages = ATOMIC64_INIT(0);
+ static atomic64_t cxl_pages = ATOMIC64_INIT(0);
+ static atomic64_t dsa_pages = ATOMIC64_INIT(0);
+@@ -18,6 +21,44 @@ static atomic64_t fallback_batches = ATOMIC64_INIT(0);
+ static atomic64_t fallback_pages = ATOMIC64_INIT(0);
+ static atomic64_t copy_errors = ATOMIC64_INIT(0);
+ 
++int migrate_copy_register(const struct migrate_copy_ops *ops)
++{
++	unsigned long flags;
++	int i, ret = 0;
++
++	if (!ops || !ops->mask || (ops->mask & ~MIGRATE_COPY_BACKEND_MASK) ||
++	    !ops->prepare || !ops->submit || !ops->wait || !ops->release)
++		return -EINVAL;
++
++	spin_lock_irqsave(&copy_provider_lock, flags);
++	for (i = 0; i < ARRAY_SIZE(copy_providers); i++) {
++		if ((ops->mask & BIT(i)) && copy_providers[i]) {
++			ret = -EBUSY;
++			goto out;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(copy_providers); i++)
++		if (ops->mask & BIT(i))
++			copy_providers[i] = ops;
++out:
++	spin_unlock_irqrestore(&copy_provider_lock, flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(migrate_copy_register);
++
++void migrate_copy_unregister(const struct migrate_copy_ops *ops)
++{
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&copy_provider_lock, flags);
++	for (i = 0; i < ARRAY_SIZE(copy_providers); i++)
++		if (copy_providers[i] == ops)
++			copy_providers[i] = NULL;
++	spin_unlock_irqrestore(&copy_provider_lock, flags);
++}
++EXPORT_SYMBOL_GPL(migrate_copy_unregister);
++
+ struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason)
+ {
+ 	struct migrate_copy_batch *batch;
+@@ -73,13 +114,42 @@ static int migrate_copy_cpu(struct migrate_copy_batch *batch,
+ 
+ void migrate_copy_submit(struct migrate_copy_batch *batch)
+ {
++	const struct migrate_copy_ops *ops = NULL;
+ 	unsigned int backend;
++	unsigned long flags;
+ 	u64 start_ns;
+-	int i;
++	int i, ret;
+ 
+ 	if (!batch || !batch->nr)
+ 		return;
+ 	backend = batch->mode & MIGRATE_COPY_BACKEND_MASK;
++	batch->submitted = true;
++	if (backend && is_power_of_2(backend)) {
++		spin_lock_irqsave(&copy_provider_lock, flags);
++		ops = copy_providers[__ffs(backend)];
++		if (ops && !try_module_get(ops->owner))
++			ops = NULL;
++		spin_unlock_irqrestore(&copy_provider_lock, flags);
++	}
++
++	if (ops) {
++		batch->ops = ops;
++		start_ns = ktime_get_ns();
++		ret = ops->prepare(batch);
++		migrate_profile_add(&batch->profile, MP_PREPARE,
++				    ktime_get_ns() - start_ns, 1);
++		if (!ret) {
++			start_ns = ktime_get_ns();
++			ops->submit(batch);
++			migrate_profile_add(&batch->profile, MP_SUBMIT,
++					    ktime_get_ns() - start_ns, 1);
++			return;
++		}
++		migrate_profile_count(&batch->profile, MPE_PREPARE_FAILURES, 1);
++		batch->ops = NULL;
++		module_put(ops->owner);
++	}
++
+ 	if (backend) {
+ 		atomic64_inc(&fallback_batches);
+ 		migrate_profile_count(&batch->profile, MPE_FALLBACK_BATCHES, 1);
+@@ -92,12 +162,55 @@ void migrate_copy_submit(struct migrate_copy_batch *batch)
+ 			    ktime_get_ns() - start_ns, 1);
+ }
+ 
++int migrate_copy_wait(struct migrate_copy_batch *batch, unsigned int index)
++{
++	struct migrate_copy_pair *pair;
++	u64 start_ns;
++	int ret;
++
++	if (WARN_ON_ONCE(!batch || !batch->submitted || index >= batch->nr))
++		return -EINVAL;
++	pair = &batch->pairs[index];
++	if (pair->status != -EINPROGRESS)
++		return pair->status;
++
++	start_ns = ktime_get_ns();
++	ret = batch->ops->wait(batch, index);
++	migrate_profile_add(&batch->profile, MP_WAIT,
++			    ktime_get_ns() - start_ns, 1);
++	if (ret) {
++		atomic64_inc(&copy_errors);
++		migrate_profile_count(&batch->profile, MPE_COPY_ERRORS, 1);
++		/* Provider guarantees this pair is no longer accessible by DMA. */
++		ret = migrate_copy_cpu(batch, pair, true);
++	} else if (batch->mode & MIGRATE_COPY_DSA) {
++		atomic64_inc(&dsa_pages);
++		migrate_profile_count(&batch->profile, MPE_DSA_PAGES, 1);
++	} else {
++		atomic64_inc(&cxl_pages);
++		migrate_profile_count(&batch->profile, MPE_CXL_PAGES, 1);
++	}
++	pair->status = ret;
++	return ret;
++}
++
+ void migrate_copy_finish(struct migrate_copy_batch *batch)
+ {
++	u64 start_ns;
++
+ 	if (!batch)
+ 		return;
++	if (batch->ops) {
++		start_ns = ktime_get_ns();
++		batch->ops->release(batch);
++		migrate_profile_add(&batch->profile, MP_RELEASE,
++				    ktime_get_ns() - start_ns, 1);
++		module_put(batch->ops->owner);
++	}
+ 	migrate_profile_merge(batch->mode, batch->reason, &batch->profile);
+ 	memset(&batch->profile, 0, sizeof(batch->profile));
++	batch->ops = NULL;
++	batch->private = NULL;
+ 	batch->nr = 0;
+ 	batch->submitted = false;
+ }

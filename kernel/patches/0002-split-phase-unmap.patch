@@ -1,0 +1,357 @@
+Subject: [PATCH 02/11] split phase unmap
+
+Separate lock and allocation work from installing migration entries and flushing the TLB.
+
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 8d9cd64fd726818dbdb6ed6e31afdf86d89fcbae..621a9ed5c1c7f96967373436f0843ce05019b053 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1146,6 +1146,181 @@ static void migrate_folio_done(struct folio *src, enum migrate_reason reason)
+ 		folio_put(src);
+ }
+ 
++static int migrate_folio_unmap_prep(new_folio_t get_new_folio,
++				    free_folio_t put_new_folio,
++				    unsigned long private, struct folio *src,
++				    struct folio **dstp, enum migrate_mode mode,
++				    enum migrate_reason reason,
++				    struct list_head *ret)
++{
++	u64 step_start_ns;
++	// handle all the checkings
++	struct folio *dst;
++	int rc = -EAGAIN;
++	int old_page_state = 0;
++	struct anon_vma *anon_vma = NULL;
++	bool is_lru = !__folio_test_movable(src);
++	bool locked = false;
++	bool dst_locked = false;
++	bool check_ret = false;
++
++	if (folio_ref_count(src) == 1) {
++		/* Folio was freed from under us. So we are done. */
++		folio_clear_active(src);
++		folio_clear_unevictable(src);
++		/* free_pages_prepare() will clear PG_isolated. */
++		list_del(&src->lru);
++		migrate_folio_done(src, reason);
++		return MIGRATEPAGE_SUCCESS;
++	}
++
++	step_start_ns = ktime_get_ns();
++	dst = get_new_folio(src, private); // XXX, needs undo
++	cxl_account_stat(offload_new_folio_accu, offload_new_folio_cnt,
++			 step_start_ns, 1);
++
++	if (!dst)
++		return -ENOMEM;
++	*dstp = dst;
++
++	dst->private = NULL;
++
++	step_start_ns = ktime_get_ns();
++	check_ret = folio_trylock(src); // XXX, needs undo
++	cxl_account_stat(offload_trylock_src_accu, offload_trylock_src_cnt,
++			 step_start_ns, 1);
++
++	if (!check_ret) {
++		if (ASYNC_OPT_MODES)
++			goto out;
++		if (current->flags & PF_MEMALLOC)
++			goto out;
++		if (mode == MIGRATE_SYNC_LIGHT && !folio_test_uptodate(src))
++			goto out;
++
++		folio_lock(src);
++	}
++	locked = true;
++
++	step_start_ns = ktime_get_ns();
++	check_ret = folio_test_mlocked(src); // TODO, fast, move out?
++	cxl_account_stat(offload_test_mlock_src_accu, offload_test_mlock_src_cnt,
++			 step_start_ns, 1);
++
++	if (check_ret)
++		old_page_state |= PAGE_WAS_MLOCKED;
++
++	step_start_ns = ktime_get_ns();
++	check_ret = folio_test_writeback(src); // TODO, fast, move out?
++	cxl_account_stat(offload_test_wb_src_accu, offload_test_wb_src_cnt,
++			 step_start_ns, 1);
++
++	if (check_ret) {
++		switch (mode) {
++		case MIGRATE_SYNC:
++			break;
++		default:
++			rc = -EBUSY;
++			goto out;
++		}
++		folio_wait_writeback(src);
++	}
++
++	if (unlikely(!folio_trylock(dst)))
++		goto out;
++	dst_locked = true;
++
++	if (unlikely(!is_lru)) {
++		step_start_ns = ktime_get_ns();
++		__migrate_folio_record(dst, old_page_state,
++				       anon_vma); // TODO, fast, move out?
++		cxl_account_stat(offload_new_record_accu, offload_new_record_cnt,
++				 step_start_ns, 1);
++		return MIGRATEPAGE_UNMAP;
++	}
++	if (!src->mapping) {
++		if (folio_test_private(src)) {
++			try_to_free_buffers(src);
++			goto out;
++		}
++	}
++
++	return MIGRATEPAGE_UNMAP; // return ok for now
++	// the page may still need undo upon
++	//      try_to_migrate failures
++
++out:
++	if (rc == -EAGAIN)
++		ret = NULL;
++
++	// anon_vma is not collected until unmap_fast
++	//  undo here needs to guarantee no unmap_fast in xxx
++	//  assuming rc != MIGRATEPAGE_UNMAP
++	pr_info("undo in unmap_prep\n");
++	migrate_folio_undo_src(src, old_page_state & PAGE_WAS_MAPPED, anon_vma,
++			       locked, ret);
++	migrate_folio_undo_dst(dst, dst_locked, put_new_folio, private);
++
++	return rc;
++}
++
++static int migrate_folio_unmap_fast(free_folio_t put_new_folio,
++				    unsigned long private, struct folio *src,
++				    struct folio *dst, enum migrate_mode mode,
++				    enum migrate_reason reason,
++				    struct list_head *ret)
++{
++	u64 step_start_ns;
++	struct anon_vma *anon_vma = NULL;
++	int old_page_state = 0;
++	int check_ret;
++
++	// by the time we get here, both should be locked
++	bool dst_locked = true;
++	bool locked = true;
++
++	step_start_ns = ktime_get_ns();
++	check_ret = folio_test_mlocked(src); // TODO, fast, move out?
++	cxl_account_stat(offload_test_mlock_src_accu, offload_test_mlock_src_cnt,
++			 step_start_ns, 1);
++
++	if (check_ret)
++		old_page_state |= PAGE_WAS_MLOCKED;
++
++	if (folio_test_anon(src) && !folio_test_ksm(src)) {
++		step_start_ns = ktime_get_ns();
++		anon_vma = folio_get_anon_vma(src); // XXX, needs undo
++		cxl_account_stat(offload_get_src_vma_accu, offload_get_src_vma_cnt,
++				 step_start_ns, 1);
++	}
++
++	// handle all try_to_migrate and undo
++	if (folio_mapped(src)) {
++		step_start_ns = ktime_get_ns();
++		/* Establish migration ptes */
++		VM_BUG_ON_FOLIO(folio_test_anon(src) && !folio_test_ksm(src) &&
++					!anon_vma,
++				src);
++		try_to_migrate(src, ASYNC_OPT_MODES ? TTU_BATCH_FLUSH : 0);
++		old_page_state |= PAGE_WAS_MAPPED;
++		cxl_account_stat(offload_try_mig_accu, offload_try_mig_cnt,
++				 step_start_ns, 1);
++	}
++
++	if (!folio_mapped(src)) {
++		step_start_ns = ktime_get_ns();
++		__migrate_folio_record(dst, old_page_state, anon_vma);
++		cxl_account_stat(offload_new_record_accu, offload_new_record_cnt,
++				 step_start_ns, 1);
++		return 0;
++	}
++
++	pr_info("undo in unmap_fast\n");
++	migrate_folio_undo_src(src, old_page_state, anon_vma, locked, NULL);
++	migrate_folio_undo_dst(dst, dst_locked, put_new_folio, private);
++	return -EAGAIN;
++}
++
+ /* Obtain the lock on page, remove all ptes. */
+ static int migrate_folio_unmap(new_folio_t get_new_folio,
+ 			       free_folio_t put_new_folio,
+@@ -2209,6 +2384,7 @@ out:
+ 	return nr_failed;
+ }
+ 
++//      with unmap optimization
+ static int migrate_pages_batch(struct list_head *from,
+ 			       new_folio_t get_new_folio,
+ 			       free_folio_t put_new_folio,
+@@ -2230,6 +2406,8 @@ static int migrate_pages_batch(struct list_head *from,
+ 	bool is_large = false;
+ 	struct folio *folio, *folio2, *dst = NULL, *dst2;
+ 	int rc, rc_saved = 0, nr_pages;
++	LIST_HEAD(prep_unmap_folios);
++	LIST_HEAD(prep_dst_folios);
+ 	LIST_HEAD(unmap_folios);
+ 	LIST_HEAD(dst_folios);
+ 
+@@ -2280,10 +2458,16 @@ static int migrate_pages_batch(struct list_head *from,
+ 				continue;
+ 			}
+ 			folio_start_ns = ktime_get_ns();
+-			rc = migrate_folio_unmap(get_new_folio,
+-						 put_new_folio, private,
+-						 folio, &dst, mode,
+-						 reason, ret_folios);
++			if (copy_mode & OFFLOAD_UNMAP_OPT) {
++				rc = migrate_folio_unmap_prep(
++					get_new_folio, put_new_folio, private,
++					folio, &dst, mode, reason, ret_folios);
++			} else {
++				rc = migrate_folio_unmap(get_new_folio,
++							 put_new_folio, private,
++							 folio, &dst, mode,
++							 reason, ret_folios);
++			}
+ 			elapsed_ns = ktime_get_ns() - folio_start_ns;
+ 			cxl_account_stat(offload_unmap_call_accu, offload_unmap_call_cnt,
+ 					 folio_start_ns, 1);
+@@ -2336,10 +2520,18 @@ static int migrate_pages_batch(struct list_head *from,
+ 				/* nr_failed isn't updated for not used */
+ 				stats->nr_thp_failed += thp_retry;
+ 				rc_saved = rc;
+-				if (list_empty(&unmap_folios))
+-					goto out;
+-				else
+-					goto move;
++				if (copy_mode & OFFLOAD_UNMAP_OPT) {
++					if (list_empty(&unmap_folios) &&
++					    list_empty(&prep_unmap_folios))
++						goto out;
++					else
++						goto finalize_unmap;
++				} else {
++					if (list_empty(&unmap_folios))
++						goto out;
++					else
++						goto move;
++				}
+ 				break;
+ 			case -EAGAIN:
+ 				retry++;
+@@ -2351,9 +2543,16 @@ static int migrate_pages_batch(struct list_head *from,
+ 				stats->nr_thp_succeeded += is_thp;
+ 				break;
+ 			case MIGRATEPAGE_UNMAP:
+-				list_move_tail(&folio->lru,
+-					       &unmap_folios);
+-				list_add_tail(&dst->lru, &dst_folios);
++				if (copy_mode & OFFLOAD_UNMAP_OPT) {
++					list_move_tail(&folio->lru,
++						       &prep_unmap_folios);
++					list_add_tail(&dst->lru,
++						      &prep_dst_folios);
++				} else {
++					list_move_tail(&folio->lru,
++						       &unmap_folios);
++					list_add_tail(&dst->lru, &dst_folios);
++				}
+ 				break;
+ 			default:
+ 				/*
+@@ -2370,6 +2569,54 @@ static int migrate_pages_batch(struct list_head *from,
+ 		}
+ 	}
+ 
++finalize_unmap:
++	if (copy_mode & OFFLOAD_UNMAP_OPT) {
++		if (!list_empty(&prep_unmap_folios)) {
++			BUG_ON(list_empty(&prep_dst_folios));
++			while (!list_empty(&prep_unmap_folios)) {
++				BUG_ON(list_empty(&prep_dst_folios));
++				folio = list_first_entry(&prep_unmap_folios,
++							 struct folio, lru);
++				dst = list_first_entry(&prep_dst_folios,
++						       struct folio, lru);
++				is_thp = folio_test_large(folio) &&
++					 folio_test_pmd_mappable(folio);
++				nr_pages = folio_nr_pages(folio);
++				list_del_init(&folio->lru);
++				list_del_init(&dst->lru);
++
++				// do actual unmap and
++				folio_start_ns = ktime_get_ns();
++				rc = migrate_folio_unmap_fast(put_new_folio,
++							      private, folio,
++							      dst, mode, reason,
++							      NULL);
++				migrate_profile_record(copy_mode, reason, MP_UNMAP,
++						       ktime_get_ns() - folio_start_ns, 1);
++
++				if (rc == MIGRATEPAGE_SUCCESS) {
++					list_add_tail(&folio->lru,
++						      &unmap_folios);
++					list_add_tail(&dst->lru, &dst_folios);
++				} else if (rc == -EAGAIN) {
++					retry++;
++					thp_retry += is_thp;
++					nr_retry_pages += nr_pages;
++					list_add_tail(&folio->lru, from);
++				} else {
++					pr_err("unmap failed, rc: %d\n", rc);
++					nr_failed++;
++					stats->nr_thp_failed += is_thp;
++					stats->nr_failed_pages += nr_pages;
++					list_add_tail(&folio->lru, ret_folios);
++				}
++			}
++			BUG_ON(!list_empty(&prep_dst_folios));
++		} else {
++			BUG_ON(!list_empty(&prep_dst_folios));
++		}
++	}
++
+ 	nr_failed += retry;
+ 	stats->nr_thp_failed += thp_retry;
+ 	stats->nr_failed_pages += nr_retry_pages;
+@@ -2458,6 +2705,30 @@ out:
+ 				 unmap_start_ns, 1);
+ 	phase_start_ns = ktime_get_ns();
+ 	/* Cleanup remaining folios */
++	if (!list_empty(&prep_unmap_folios)) {
++		BUG_ON(list_empty(&prep_dst_folios));
++		while (!list_empty(&prep_unmap_folios)) {
++			folio = list_first_entry(&prep_unmap_folios,
++						 struct folio, lru);
++			dst = list_first_entry(&prep_dst_folios,
++					       struct folio, lru);
++
++			list_del_init(&folio->lru);
++			list_del_init(&dst->lru);
++
++			/*
++			 * Prep-stage folios have not installed migration entries
++			 * yet, so only unlock/put them back.
++			 */
++			migrate_folio_undo_src(folio, false, NULL, true,
++					       ret_folios);
++			migrate_folio_undo_dst(dst, true, put_new_folio, private);
++		}
++		BUG_ON(!list_empty(&prep_dst_folios));
++	} else {
++		BUG_ON(!list_empty(&prep_dst_folios));
++	}
++
+ 	if (!list_empty(&unmap_folios)) {
+ 		BUG_ON(list_empty(&dst_folios));
+ 		dst = list_first_entry(&dst_folios, struct folio, lru);

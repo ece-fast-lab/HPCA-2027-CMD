@@ -1,0 +1,947 @@
+Subject: [PATCH 09/11] ucr dsa whole batch
+
+Add the ordinary-order DSA baseline with one completion barrier before remap.
+
+diff --git a/Documentation/admin-guide/mm/dsa-migration-baseline.rst b/Documentation/admin-guide/mm/dsa-migration-baseline.rst
+new file mode 100644
+index 0000000000000000000000000000000000000000..42f7a47e2f8e3f49554dc5a6c8feaef0bcb00be6
+--- /dev/null
++++ b/Documentation/admin-guide/mm/dsa-migration-baseline.rst
+@@ -0,0 +1,181 @@
++DSA baseline for ordinary batched migration
++==========================================
++
++Mode 4 selects DSA copying inside the ordinary batched migration sequence.
++It disables split unmapping, slicing, copy/remap pipelining, early request
++preparation, and resource release after remapping. Mode 84 retains all three
++optimized preparation and retirement phases described in
++:doc:`dsa-migration-preparation`.
++
++Selection and scope
++-------------------
++
++``/proc/cxl_offload_mode`` combines a copy backend with migration options:
++
++===== ===============================================================
++Mode  Behavior
++===== ===============================================================
++0     CPU copy without the custom migration options.
++4     DSA baseline: ordinary unmapping, one completed copy batch, remap.
++80    CPU copy with split unmapping and the copy-provider pipeline.
++82    Type2/CXL copy with split unmapping and copy/remap pipelining.
++84    Optimized DSA with split unmapping and copy/remap pipelining.
++===== ===============================================================
++
++DSA is bit 2 (value 4), split unmapping is bit 4 (value 16), and pipelining
++is bit 6 (value 64). Thus the baseline needs no additional selector bit.
++Other DSA optimization combinations remain invalid. The existing copy
++verification bit, value 8, can be added: mode 12 is the debug baseline and
++mode 92 is the debug optimized path. Verification adds CPU reads and is not
++appropriate for the performance comparison.
++
++The baseline applies to DAMON and static_m5 promotion. Its DSA eligibility
++remains 4 KB anonymous pages from node 2 to node 0 or 1, with the existing
++locking, mapping and reference-count checks. Unsupported folios use ordinary
++CPU migration. Migration policy, target node and tracker configuration are
++independent of this copy selector.
++
++Set ``/proc/offload_migrate_batch_size`` to the outer batch size. Values
++through 512 are supported, including every integer from 64 through 512.
++The actual eligible copy count can be smaller because a policy supplies a
++partial batch or some folios fail unmapping or eligibility checks.
++
++Execution and failure handling
++------------------------------
++
++The baseline retains the original unmap and move retry loops, list ordering,
++and large-folio handling in ``migrate_pages_batch_orig()``. Its normal
++successful sequence is::
++
++  allocate and lock destinations; replace source PTEs
++    -> finish the ordinary batched CPU TLB flush
++    -> allocate the copy container; select all eligible pairs
++    -> claim one DSA request and reserve one queue descriptor
++    -> DMA-map sources and destinations; construct the descriptor list
++    -> submit one hardware BATCH covering all eligible pages
++    -> observe terminal completion; DMA-unmap every accepted pair
++    -> release the descriptor, request and provider references
++    -> run the ordinary move/remap loop, skipping already completed copies
++
++The hardware still operates asynchronously, but the migration thread waits
++for the entire accepted copy group before entering the move/remap loop.
++There is no copy/remap overlap and no inner subdivision. The provider's
++``chunk_pages`` module parameter is ignored for this path. Two through 512
++accepted pages use one BATCH; a singleton uses one direct MEMMOVE, and an
++empty eligible set submits nothing. Coherent descriptor/completion storage
++is still preallocated when a work queue is initialized; per-migration
++request reservation and both streaming DMA mappings occur after the flush.
++
++A work queue must accept the whole eligible batch. An insufficient batch
++limit, unavailable provider/request/descriptor, or preparation failure uses
++the existing CPU fallback; it does not silently split the baseline into
++smaller DSA submissions. Copy errors can recover on the CPU only after DSA
++has completed and DMA ownership has been returned. A failed recovery rolls
++the pair back. A stalled device retains ownership until terminal completion;
++a timeout is not permission to reuse its pages.
++
++If post-copy metadata migration returns ``-EAGAIN``, the ordinary move loop
++retries with a fresh CPU copy. It does not reuse a potentially stale copied
++image after a reference-count race. These retries are timed as
++``skipped_move``. Pair results remain available through the first move pass,
++but all provider resources have already been returned before it starts.
++
++Preparing a future hardware test
++--------------------------------
++
++Boot a kernel and ``idxd_migrate`` module built from this baseline branch.
++The previously installed early-preparation kernel does not accept mode 4.
++Use a dedicated kernel DSA work queue bound to ``migrate``, with
++``max_batch_size >= 512`` to cover the entire requested sweep. This is the
++maximum number of child descriptors in one hardware BATCH, not the queue's
++``size`` (number of parent submissions). A queue size of 128 can remain 128.
++
++For a disabled, unused DSA device, run the kernel-owned helper from this
++source tree. The following commands work in bash and fish::
++
++  sudo modprobe idxd
++  sudo modprobe idxd_migrate chunk_pages=32
++  sudo bash tools/dsa/setup-migration.sh --device dsa0 --chunk-pages 32 --wq-size 128 --max-batch-size 512
++
++The last command prints its plan. Add ``--apply`` to configure that unused
++device. The helper refuses enabled devices and existing clients; it does
++not disable or replace active queues. If ``idxd_migrate`` is already loaded,
++``modprobe`` does not change its parameter: inspect
++``/sys/module/idxd_migrate/parameters/chunk_pages`` first. Keeping it at 32
++allows mode 84 to retain its current chunk size while mode 4 ignores it.
++
++Before starting migration, select a batch and the baseline::
++
++  printf '1\n' | sudo tee /proc/cxl_migrate_mode
++  printf '512\n' | sudo tee /proc/offload_migrate_batch_size
++  printf '4\n' | sudo tee /proc/cxl_offload_mode
++  cat /proc/cxl_offload_mode /proc/offload_migrate_batch_size
++  cat /sys/bus/dsa/devices/wq0.0/max_batch_size
++  cat /proc/migrate_copy_stats
++
++Use the actual configured queue name instead of ``wq0.0`` if different.
++``cxl_migrate_mode=1`` retains the existing nonblocking ``MIGRATE_OFFLOAD``
++policy call; the separate ``cxl_offload_mode=4`` chooses baseline copying.
++Repeat with outer batches 64, 256 and 512 for the historical comparison,
++holding the workload, policy and other controls fixed. The same selector
++also supports intermediate outer batch sizes. Stop and drain migration
++before changing modes or resetting timing counters.
++
++The existing testing-repository setup and application wrappers were written
++for mode 84. Do not run them unchanged as a baseline experiment: they may
++overwrite mode 4 or reject it. Before a baseline workload run, parameterize
++the requested copy mode in the setup and workload wrapper, record it in
++metadata, and pass it through ``check_static_m5.py`` and
++``validate_dsa_timing.py``. For mode 4, their readiness checks should require
++a sufficient work-queue ``max_batch_size`` and should not interpret
++``chunk_pages`` as the baseline's completion-group size. These application
++script changes are separate from this kernel implementation.
++
++Timing interpretation and acceptance
++-----------------------------------
++
++The baseline reuses the version-2 timing frame, names, units and count
++denominators. No new dmesg parser format is needed. The existing parser
++writes these counters to ``log_time.csv`` and ``log_time_timing.csv``.
++
++* ``unmap_prep`` includes the full ordinary per-folio unmap operation:
++  allocation, locks and PTE replacement. ``unmap`` and ``early_prepare``
++  have zero calls because there is no separate fast-unmap or early phase.
++* ``tlb_flush`` surrounds the ordinary flush. ``prepare``, including
++  ``acquire``, ``reserve``, ``map_build``, ``src_map`` and ``dst_map``, follows
++  it. A successful provider request has one preparation invocation.
++* ``submit`` surrounds the single submission. ``chunk_wait`` and
++  ``observed_latency`` count that one completion group; ``wait`` includes
++  all per-pair waits and DMA unmapping before the first remap.
++* ``release``, including ``descriptor_release``, occurs before remapping.
++  ``dma_cleanup`` accumulates pair unmapping plus descriptor return and
++  counts once for the single final copy group. It overlaps ``wait`` and
++  ``release`` and must not be added to them as a disjoint stage.
++* ``remap`` covers post-copy folio moves, including metadata updates,
++  PTE restoration and failed-pair rollback. ``skipped_move`` covers ordinary
++  CPU migration of unsupported folios and subsequent move retries.
++  ``cleanup`` covers residual-folio rollback. ``batch`` includes the whole
++  invocation, including copy-container allocation and final accounting.
++
++The legacy move-loop interval includes synchronous copy preparation,
++submission, completion and release followed by remapping. The legacy
++``offload_move_copy`` timer surrounds the ordinary move helper; for a pair
++already copied by DSA it measures metadata finalization, not DMA execution.
++Use the DSA stage counters for copy-related breakdowns.
++
++For a healthy, fully submitted eligible batch, expect one submitted,
++completed and successful chunk; one ``dma_cleanup`` and one descriptor
++release; and as many source/destination map calls as accepted pages.
++Aggregate chunk counts can be below ``batch_cnt`` because some batches
++contain no eligible pages or fall back. The ratio of submitted pages to
++submitted chunks can be below the configured outer size for partial
++batches. Confirm growing ``dsa_pages`` and inspect fallback, preparation
++failure and error counters; selecting mode 4 alone does not prove DSA ran.
++
++DSA completion records contain no hardware timestamps. Observed latency
++still includes submission overhead, queueing, execution and scheduling
++delay, but the baseline does not defer observation while earlier pages are
++remapped. Compare aggregate costs per batch and per copied page as well as
++the application metrics. The timing groups identify backend and policy,
++not mode 4 versus 84: save selector metadata and use separate measurement
++windows. See :doc:`migration-offload-timing` for nested-stage accounting.
+diff --git a/Documentation/admin-guide/mm/dsa-migration-preparation.rst b/Documentation/admin-guide/mm/dsa-migration-preparation.rst
+index d146c265ae0f52dd1486eb6487def126744d8289..451cbbb60d498790e75816de367d86c990bd3b03 100644
+--- a/Documentation/admin-guide/mm/dsa-migration-preparation.rst
++++ b/Documentation/admin-guide/mm/dsa-migration-preparation.rst
+@@ -9,6 +9,9 @@ configuration. The split-unmap pipelined DSA selector remains mode 84; CPU
+ mode 80 and CXL mode 82 retain their existing providers. The chunk size is
+ still controlled by the existing ``idxd_migrate.chunk_pages`` parameter;
+ 32 pages remains the configuration used for the comparison experiments.
++These phases apply to optimized mode 84. Mode 4 uses the ordinary migration
++sequence, completing one whole-batch DSA copy and resource cleanup before
++remapping; see :doc:`dsa-migration-baseline`.
+ 
+ Scope and invariants
+ --------------------
+diff --git a/Documentation/admin-guide/mm/index.rst b/Documentation/admin-guide/mm/index.rst
+index f1d6a3662429062dfc0823a242bb8faeaacfc835..7c2f0b2dd093d6c569520012487f2c20d95e71fb 100644
+--- a/Documentation/admin-guide/mm/index.rst
++++ b/Documentation/admin-guide/mm/index.rst
+@@ -27,6 +27,7 @@ the Linux memory management.
+    concepts
+    cma_debugfs
+    damon/index
++   dsa-migration-baseline
+    dsa-migration-preparation
+    hugetlbpage
+    idle_page_tracking
+diff --git a/Documentation/admin-guide/mm/migration-offload-timing.rst b/Documentation/admin-guide/mm/migration-offload-timing.rst
+index 11d6d76a2e93d67f9e7654beb4bf853e805db684..a6434b54949647aa06ca72f16e634cb1d54c4a85 100644
+--- a/Documentation/admin-guide/mm/migration-offload-timing.rst
++++ b/Documentation/admin-guide/mm/migration-offload-timing.rst
+@@ -4,7 +4,8 @@ Migration offload aggregate timing
+ The split-unmap copy pipeline exposes common timing stages for CPU (mode 80),
+ CXL (mode 82), and DSA (mode 84). These modes retain the same migration policy
+ and provider selection semantics. Timing does not configure an accelerator or
+-start migration.
++start migration. The ordinary batched DSA baseline (mode 4) reuses the same
++stages with the execution order described in :doc:`dsa-migration-baseline`.
+ 
+ Timestamp ownership and collection
+ ----------------------------------
+@@ -15,7 +16,8 @@ rescheduling and migration to another CPU. Per-CPU storage contains only
+ accumulated durations and counts. Short raw spinlock sections protect updates,
+ snapshot copies, and resets; no accounting lock spans allocation, unmapping,
+ DMA submission, polling, or remapping. Provider counters accumulate in the
+-copy batch and merge when its resources are released.
++copy batch and merge when that container is finished. In mode 4, provider
++resources are released before remapping and the counters merge afterward.
+ 
+ All durations are elapsed nanoseconds, including time when the migration task
+ is descheduled. They are not task CPU time. Instrumentation itself has overhead;
+@@ -56,9 +58,11 @@ recovery under DSA selection. The new backend activity events distinguish
+ actual CPU/CXL/DSA copied pages. Unsupported folios are timed as ``skipped_move``
+ and do not enter these provider page counters.
+ 
+-The new complete stage coverage is for the copy-provider pipeline. Ordinary
+-non-pipeline migration retains its legacy timings. All scopes are inclusive
+-unless stated otherwise; do not sum nested stages into a migration total.
++The complete stage coverage applies to the copy-provider pipeline and the
++mode-4 DSA baseline. Other ordinary non-pipeline migration retains its legacy
++timings. All scopes are inclusive unless stated otherwise; do not sum nested
++stages into a migration total. Backend labels do not distinguish modes 4 and
++84: retain selector metadata and measure them in separate reset/dump windows.
+ 
+ ================== ========================================================
+ Stage              Scope and count denominator
+@@ -70,16 +74,16 @@ unmap_prep         Per-folio preparation attempt. Without split-unmap mode,
+ unmap              Per-folio split-unmap finalization attempt.
+ tlb_flush          One batched TLB flush call.
+ prepare            One provider preparation attempt, including failure cleanup.
+-                   DSA adds both early preparation and final preparation to
+-                   this total, counting each invocation separately. CPU
+-                   selection has no provider preparation call.
++                   Optimized DSA adds early and final preparation separately;
++                   baseline DSA has only post-flush preparation. CPU selection
++                   has no provider preparation call.
+ submit             One provider submission call, or the whole synchronous CPU
+                    copy loop for CPU selection/pre-submission fallback.
+ wait               One provider wait call per folio, including cached chunk
+                    checks and DMA cleanup; excludes subsequent CPU recovery.
+ release            One provider release call, including any remaining drain.
+-                   DSA also returns its descriptor slots here, after normal
+-                   per-folio remapping.
++                   DSA also returns its descriptor slots here: after normal
++                   per-folio remapping in mode 84, before any move in mode 4.
+ remap              One post-copy folio move attempt, including metadata, PTE
+                    restoration, LRU updates, unlocks and source completion.
+ cpu_copy           CPU copy under CPU selection; count is attempted base pages.
+@@ -131,9 +135,11 @@ descriptor_release Return of a reserved queue descriptor slot at normal
+ 
+ Later per-page waits for a chunk whose completion has already been observed
+ do not increment ``chunk_wait`` or ``observed_latency`` counts. They still
+-release each page pair's own streaming DMA mappings before its remap. With
+-512 eligible pages and 32-page chunks, a fully submitted request has 16
+-chunks. Partial batches may have fewer chunks and a smaller final chunk.
++release each page pair's own streaming DMA mappings before its remap. In
++optimized mode 84, 512 eligible pages and 32-page chunks give 16 chunks;
++partial batches may have fewer chunks and a smaller final chunk. In mode 4,
++all eligible pairs form one chunk regardless of ``chunk_pages`` and all
++pair waits and provider release finish before the first move/remap attempt.
+ 
+ ``dma_cleanup`` retains one count per final copy chunk. Its duration adds the
+ individual pair-unmapping intervals and deferred descriptor release, rather
+@@ -144,13 +150,14 @@ that aggregate, so the two cannot be added to obtain total cleanup time.
+ The descriptor counter also includes unused upper-bound reservations, which
+ do not become final copy chunks and are excluded from ``dma_cleanup_cnt``.
+ Descriptor slots are returned at provider release, after the normal remap
+-loop; canceled early preparations release their resources before the
+-corresponding folios are freed or reused. Rollback is charged to
++loop in mode 84 and before it in mode 4; canceled early preparations release
++their resources before the corresponding folios are freed or reused.
++Rollback is charged to
+ ``prepare_cleanup`` rather than final-request ``dma_cleanup`` or
+ ``descriptor_release``.
+ 
+-Early destination mapping occurs after successful folio preparation and
+-before PTE removal. Its ``early_prepare`` time is not also charged to
++In mode 84, early destination mapping occurs after successful folio
++preparation and before PTE removal. Its ``early_prepare`` time is not charged to
+ ``unmap_prep`` or ``unmap``. Thus ``prepare`` remains one of the disjoint host
+ stages that fit within ``batch``. Its average per call, and the average
+ ``map_build`` per call, are not directly comparable with a kernel that only
+@@ -168,8 +175,9 @@ hardware chunk count. A failed provider copy followed by a failed CPU recovery
+ can contribute two errors for one folio.
+ 
+ DSA completion records have no hardware timestamp. ``observed_latency`` includes
+-submission overhead, queueing, execution, and delayed observation while earlier
+-folios are remapped. It is not pure hardware copy latency or exact overlap
++submission overhead, queueing, execution, and scheduling delay. Mode 84 can
++also delay observation while earlier folios are remapped; mode 4 waits before
++any remapping. It is not pure hardware copy latency or exact overlap
+ duration, and it overlaps other chunks and host stages. ``chunk_wait`` measures
+ the completion delay exposed to the migration thread. It is normally nested
+ inside ``wait``; final draining can also charge it inside ``release``.
+diff --git a/drivers/dma/idxd/migrate.c b/drivers/dma/idxd/migrate.c
+index 87ee4264c9ccd0d07161b484df686b0085788e05..7218c4e404497dea0d0f36e8a8e7d1250968d35a 100644
+--- a/drivers/dma/idxd/migrate.c
++++ b/drivers/dma/idxd/migrate.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0
+-/* Native DSA copy backend for the split-unmap migration pipeline. */
++/* Native DSA copy backend for batched and pipelined page migration. */
+ #include <linux/dma-mapping.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
+@@ -23,7 +23,8 @@
+ 
+ static unsigned int chunk_pages = 16;
+ module_param(chunk_pages, uint, 0444);
+-MODULE_PARM_DESC(chunk_pages, "Pages per completion chunk (1-128, default 16)");
++MODULE_PARM_DESC(chunk_pages,
++		"Optimized-path pages per completion chunk (1-128, default 16); mode 4 uses the whole batch");
+ 
+ struct migrate_dsa_wq;
+ 
+@@ -60,6 +61,7 @@ struct migrate_dsa_request {
+ 	unsigned int nr;
+ 	unsigned int nr_chunks;
+ 	unsigned int nr_reserved;
++	unsigned int pages_per_chunk;
+ 	bool prepared;
+ 	bool busy;
+ };
+@@ -82,7 +84,8 @@ static struct device *migrate_dsa_dev(struct migrate_dsa_request *req)
+ }
+ 
+ /* The list lock protects removal, stalled and request-slot ownership. */
+-static struct migrate_dsa_request *migrate_dsa_get(int nid)
++static struct migrate_dsa_request *
++migrate_dsa_get(int nid, unsigned int min_batch_size)
+ {
+ 	struct migrate_dsa_request *best = NULL;
+ 	struct migrate_dsa_wq *mwq;
+@@ -97,7 +100,8 @@ static struct migrate_dsa_request *migrate_dsa_get(int nid)
+ 			node_distance(nid, local);
+ 		unsigned int i;
+ 
+-		if (mwq->stalled || distance >= best_distance)
++		if (mwq->stalled || distance >= best_distance ||
++		    mwq->wq->max_batch_size < min_batch_size)
+ 			continue;
+ 		for (i = 0; i < MIGRATE_REQUESTS_PER_WQ; i++) {
+ 			if (mwq->requests[i].busy)
+@@ -171,12 +175,14 @@ static int migrate_dsa_reserve(struct migrate_copy_batch *batch,
+ {
+ 	struct migrate_profile *profile = &batch->profile;
+ 	struct migrate_dsa_request *req;
++	unsigned int pages_per_chunk = batch->single_chunk ? nr : chunk_pages;
+ 	unsigned int i;
+ 	u64 start_ns;
+ 	int ret = 0;
+ 
+ 	start_ns = ktime_get_ns();
+-	req = migrate_dsa_get(nid);
++	/* A baseline batch must fit one BATCH descriptor; never subdivide it. */
++	req = migrate_dsa_get(nid, max(pages_per_chunk, 2U));
+ 	migrate_profile_add(profile, MP_DSA_ACQUIRE,
+ 			    ktime_get_ns() - start_ns, 1);
+ 	if (!req)
+@@ -185,7 +191,8 @@ static int migrate_dsa_reserve(struct migrate_copy_batch *batch,
+ 	/* Coherent request storage was allocated at probe; claim and reset it. */
+ 	start_ns = ktime_get_ns();
+ 	req->nr = nr;
+-	req->nr_chunks = DIV_ROUND_UP(nr, chunk_pages);
++	req->pages_per_chunk = pages_per_chunk;
++	req->nr_chunks = DIV_ROUND_UP(nr, req->pages_per_chunk);
+ 	req->nr_reserved = req->nr_chunks;
+ 	req->prepared = false;
+ 	memset(req->maps, 0, sizeof(req->maps));
+@@ -197,7 +204,7 @@ static int migrate_dsa_reserve(struct migrate_copy_batch *batch,
+ 	for (i = 0; i < nr; i++) {
+ 		struct dsa_hw_desc *hw = &req->descs[i];
+ 
+-		req->pair_chunk[i] = i / chunk_pages;
++		req->pair_chunk[i] = i / req->pages_per_chunk;
+ 		hw->opcode = DSA_OPCODE_MEMMOVE;
+ 		hw->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
+ 		hw->xfer_size = PAGE_SIZE;
+@@ -373,7 +380,7 @@ static int migrate_dsa_reconcile(struct migrate_copy_batch *batch)
+ 	while (cursor < req->nr)
+ 		migrate_dsa_unmap(req, cursor++);
+ 	req->nr = batch->nr;
+-	req->nr_chunks = DIV_ROUND_UP(req->nr, chunk_pages);
++	req->nr_chunks = DIV_ROUND_UP(req->nr, req->pages_per_chunk);
+ 	return 0;
+ }
+ 
+@@ -431,8 +438,8 @@ static int migrate_dsa_prepare(struct migrate_copy_batch *batch)
+ 		struct migrate_dsa_chunk *chunk = &req->chunks[i];
+ 		struct dsa_hw_desc *hw = chunk->desc->hw;
+ 
+-		chunk->first = i * chunk_pages;
+-		chunk->nr = min(chunk_pages, req->nr - chunk->first);
++		chunk->first = i * req->pages_per_chunk;
++		chunk->nr = min(req->pages_per_chunk, req->nr - chunk->first);
+ 		/* SPR BATCH needs at least two entries; submit a singleton directly. */
+ 		if (chunk->nr == 1) {
+ 			*hw = req->descs[chunk->first];
+@@ -597,7 +604,8 @@ static void migrate_dsa_release(struct migrate_copy_batch *batch)
+ 		}
+ 	}
+ 	/*
+-	 * The normal caller has remapped every copied pair before release().
++	 * The pipeline has remapped every copied pair before release(); the
++	 * ordinary batch baseline calls it before any remap instead.
+ 	 * Keep descriptors/request storage until here, including reservations
+ 	 * made redundant by final eligibility. Do not dereference saved folios.
+ 	 */
+diff --git a/drivers/m5/cxl_migrate.c b/drivers/m5/cxl_migrate.c
+index 3f5fadd1c2f760140aa68330bc4b101784ef20d6..462d15cb4b251d480b4a14c9e2fcc040318bbb02 100644
+--- a/drivers/m5/cxl_migrate.c
++++ b/drivers/m5/cxl_migrate.c
+@@ -243,11 +243,11 @@ ssize_t proc_write_offload_mode(struct file *file, const char __user *buf,
+ 	if (backend && !is_power_of_2(backend))
+ 		return -EINVAL;
+ 
+-	/* The first DSA path preserves mode 82's split-unmap pipeline. */
++	/* DSA supports the ordinary batch baseline or the split-unmap pipeline. */
+ 	if (backend == OFFLOAD_COPY_BATCH_DSA &&
+-	    ((value & (OFFLOAD_UNMAP_OPT | OFFLOAD_PIPELINE_OPT)) !=
+-	     (OFFLOAD_UNMAP_OPT | OFFLOAD_PIPELINE_OPT) ||
+-	     (value & OFFLOAD_SLICE_OPT)))
++	    !offload_dsa_baseline(value) &&
++	    (value & OFFLOAD_MIGRATION_OPT_MASK) !=
++	    (OFFLOAD_UNMAP_OPT | OFFLOAD_PIPELINE_OPT))
+ 		return -EINVAL;
+ 
+ 	if (backend & OFFLOAD_COPY_FPGA_MASK) {
+diff --git a/include/linux/cxl_migrate.h b/include/linux/cxl_migrate.h
+index 2fe41ee054da9afb8965bd9b185aa6fee6329143..3c70d81308136f6943142b77d49aed9f96296a18 100644
+--- a/include/linux/cxl_migrate.h
++++ b/include/linux/cxl_migrate.h
+@@ -226,9 +226,17 @@ enum offload_copy_mode {
+ 			       OFFLOAD_COPY_BATCH_FPGA_CSR)
+ #define OFFLOAD_COPY_BACKEND_MASK (OFFLOAD_COPY_FPGA_MASK | \
+ 				  OFFLOAD_COPY_BATCH_DSA)
++#define OFFLOAD_MIGRATION_OPT_MASK (OFFLOAD_UNMAP_OPT | OFFLOAD_SLICE_OPT | \
++				    OFFLOAD_PIPELINE_OPT)
+ #define OFFLOAD_MODE_MASK (OFFLOAD_COPY_BACKEND_MASK | \
+-			   OFFLOAD_COPY_BATCH_FPGA_DEBUG | OFFLOAD_UNMAP_OPT | \
+-			   OFFLOAD_SLICE_OPT | OFFLOAD_PIPELINE_OPT)
++			   OFFLOAD_COPY_BATCH_FPGA_DEBUG | OFFLOAD_MIGRATION_OPT_MASK)
++
++/* DSA selection with every custom migration optimization disabled (mode 4). */
++static inline bool offload_dsa_baseline(unsigned int mode)
++{
++	return (mode & (OFFLOAD_COPY_BACKEND_MASK | OFFLOAD_MIGRATION_OPT_MASK)) ==
++		OFFLOAD_COPY_BATCH_DSA;
++}
+ 
+ // COPY related
+ #define NUM_MIG_DONE_PAGES 1
+diff --git a/include/linux/migrate_copy.h b/include/linux/migrate_copy.h
+index 671d56f6b0bf77f376ffe9270202bb5a9af75231..80ead1582242ba2bd32be48709d480532699cacf 100644
+--- a/include/linux/migrate_copy.h
++++ b/include/linux/migrate_copy.h
+@@ -23,7 +23,7 @@ struct migrate_copy_pair {
+ 	int status;
+ };
+ 
+-/* Allocated before unmapping; immutable pairs while the device owns them. */
++/* Pair identities remain immutable while the device owns their pages. */
+ struct migrate_copy_batch {
+ 	const struct migrate_copy_ops *ops;
+ 	void *private;
+@@ -32,6 +32,8 @@ struct migrate_copy_batch {
+ 	unsigned int nr;
+ 	bool submitted;
+ 	bool early_attempted;
++	/* Require one device completion group for all accepted pairs. */
++	bool single_chunk;
+ 	struct migrate_profile profile;
+ 	struct migrate_copy_pair pairs[MIGRATE_COPY_MAX_PAIRS];
+ };
+@@ -84,6 +86,8 @@ int migrate_copy_add(struct migrate_copy_batch *batch, struct folio *dst,
+ 		     struct folio *src);
+ void migrate_copy_submit(struct migrate_copy_batch *batch);
+ int migrate_copy_wait(struct migrate_copy_batch *batch, unsigned int index);
++/* Complete and release the provider, keeping pair results for later remap. */
++void migrate_copy_complete(struct migrate_copy_batch *batch);
+ void migrate_copy_finish(struct migrate_copy_batch *batch);
+ void migrate_copy_release(struct migrate_copy_batch *batch);
+ 
+diff --git a/mm/migrate.c b/mm/migrate.c
+index bbcd01e52c9021d3e6e133066e179af9281dc4c6..f7c3035801078ebc166f50c68a02131910ce6fd3 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1674,10 +1674,11 @@ out:
+ 	return rc;
+ }
+ /* Migrate the folio to the newly allocated folio in dst. */
+-static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+-			      struct folio *src, struct folio *dst,
+-			      enum migrate_mode mode,
+-			      enum migrate_reason reason, struct list_head *ret)
++static int __migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
++				struct folio *src, struct folio *dst,
++				enum migrate_mode mode,
++				enum migrate_reason reason, struct list_head *ret,
++				bool copy_done)
+ {
+ 	u64 step_start_ns;
+ 	int rc;
+@@ -1691,7 +1692,8 @@ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ 	list_del(&dst->lru);
+ 
+ 	step_start_ns = ktime_get_ns();
+-	rc = move_to_new_folio(dst, src, mode);
++	rc = copy_done ? move_to_new_folio_skip_copy(dst, src, mode) :
++			 move_to_new_folio(dst, src, mode);
+ 	cxl_account_stat(offload_move_copy_accu, offload_move_copy_cnt,
+ 			 step_start_ns, 1);
+ 
+@@ -1781,6 +1783,15 @@ out:
+ 	return rc;
+ }
+ 
++static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
++			      struct folio *src, struct folio *dst,
++			      enum migrate_mode mode,
++			      enum migrate_reason reason, struct list_head *ret)
++{
++	return __migrate_folio_move(put_new_folio, private, src, dst, mode,
++				    reason, ret, false);
++}
++
+ /*
+  * Counterpart of unmap_and_move_page() for hugepage migration.
+  *
+@@ -2058,7 +2069,8 @@ migrate_pages_batch_orig(struct list_head *from, new_folio_t get_new_folio,
+ 			 enum migrate_mode mode, int reason,
+ 			 struct list_head *ret_folios,
+ 			 struct list_head *split_folios,
+-			 struct migrate_pages_stats *stats, int nr_pass);
++			 struct migrate_pages_stats *stats, int nr_pass,
++			 unsigned int copy_mode);
+ 
+ struct tpm_stat {
+ 	uint64_t nr_pages;
+@@ -3005,6 +3017,11 @@ static int migrate_pages_batch(struct list_head *from,
+ 	unsigned int copy_mode = READ_ONCE(offload_mode);
+ 	struct migrate_copy_batch *copy = NULL;
+ 	int ret;
++
++	if (offload_dsa_baseline(copy_mode) && IS_OFFLOAD_REASON)
++		return migrate_pages_batch_orig(from, get_new_folio, put_new_folio,
++						private, mode, reason, ret_folios,
++						split_folios, stats, nr_pass, copy_mode);
+ 	if (copy_mode & OFFLOAD_SLICE_OPT && IS_OFFLOAD_REASON) {
+ 		ret = migrate_pages_slicing_without_unmap_opt(
+ 			from, get_new_folio, put_new_folio, private, mode,
+@@ -3412,24 +3429,76 @@ out:
+ 	return rc;
+ }
+ 
++/* One completed copy group, with all DMA resources returned before remap. */
++static void migrate_copy_batch_sync(struct migrate_copy_batch *copy,
++				    struct list_head *src_folios,
++				    struct list_head *dst_folios)
++{
++	struct list_head *dst_pos = dst_folios->next;
++	struct folio *src, *dst;
++	unsigned int i;
++
++	if (!copy)
++		return;
++	copy->single_chunk = true;
++	list_for_each_entry(src, src_folios, lru) {
++		VM_BUG_ON(dst_pos == dst_folios);
++		dst = list_entry(dst_pos, struct folio, lru);
++		dst_pos = dst_pos->next;
++		VM_BUG_ON_FOLIO(!folio_test_locked(src), src);
++		VM_BUG_ON_FOLIO(!folio_test_locked(dst), dst);
++		if (!migrate_copy_eligible(copy, src, dst))
++			continue;
++		if (migrate_copy_add(copy, dst, src)) {
++			/* An oversized request must not become a partial DSA batch. */
++			copy->nr = 0;
++			return;
++		}
++	}
++	VM_BUG_ON(dst_pos != dst_folios);
++	migrate_copy_submit(copy);
++	migrate_copy_complete(copy);
++
++	if (!(copy->mode & OFFLOAD_COPY_BATCH_FPGA_DEBUG))
++		return;
++	for (i = 0; i < copy->nr; i++) {
++		struct migrate_copy_pair *pair = &copy->pairs[i];
++		void *p_src, *p_dst;
++
++		if (pair->status)
++			continue;
++		p_src = kmap_local_folio(pair->src, 0);
++		p_dst = kmap_local_folio(pair->dst, 0);
++		if (memcmp(p_src, p_dst, PAGE_SIZE)) {
++			pr_err_ratelimited("migration copy verification failed\n");
++			pair->status = -EIO;
++		}
++		kunmap_local(p_dst);
++		kunmap_local(p_src);
++	}
++}
++
+ /*
+- * migrate_pages_batch() first unmaps folios in the from list as many as
+- * possible, then move the unmapped folios.
++ * Original unmap/move retry loops, with an optional completed DSA copy.
+  *
+- * We only batch migration if mode == MIGRATE_ASYNC to avoid to wait a
+- * lock or bit when we have locked more than one folio.  Which may cause
+- * deadlock (e.g., for loop device).  So, if mode != MIGRATE_ASYNC, the
+- * length of the from list must be <= 1.
++ * Only the nonblocking MIGRATE_ASYNC and MIGRATE_OFFLOAD modes can batch
++ * multiple folios: waiting for locks with several folios already locked
++ * could deadlock (e.g., for a loop device).
+  */
+-// The original implementation of migrate_pages_batch
+ static int
+ migrate_pages_batch_orig(struct list_head *from, new_folio_t get_new_folio,
+ 			 free_folio_t put_new_folio, unsigned long private,
+ 			 enum migrate_mode mode, int reason,
+ 			 struct list_head *ret_folios,
+ 			 struct list_head *split_folios,
+-			 struct migrate_pages_stats *stats, int nr_pass)
++			 struct migrate_pages_stats *stats, int nr_pass,
++			 unsigned int copy_mode)
+ {
++	u64 batch_start_ns = ktime_get_ns();
++	u64 unmap_start_ns, move_start_ns, phase_start_ns, folio_start_ns;
++	struct migrate_copy_batch *copy = NULL;
++	bool unmap_accounted = false;
++	unsigned int copy_index;
+ 	int retry = 1;
+ 	int thp_retry = 1;
+ 	int nr_failed = 0;
+@@ -3443,9 +3512,10 @@ migrate_pages_batch_orig(struct list_head *from, new_folio_t get_new_folio,
+ 	LIST_HEAD(dst_folios);
+ 	bool nosplit = (reason == MR_NUMA_MISPLACED);
+ 
+-	VM_WARN_ON_ONCE(mode != MIGRATE_ASYNC && !list_empty(from) &&
++	VM_WARN_ON_ONCE(!ASYNC_OPT_MODES && !list_empty(from) &&
+ 			!list_is_singular(from));
+ 
++	unmap_start_ns = ktime_get_ns();
+ 	for (pass = 0; pass < nr_pass && retry; pass++) {
+ 		retry = 0;
+ 		thp_retry = 0;
+@@ -3517,9 +3587,15 @@ migrate_pages_batch_orig(struct list_head *from, new_folio_t get_new_folio,
+ 				continue;
+ 			}
+ 
++			folio_start_ns = ktime_get_ns();
+ 			rc = migrate_folio_unmap(get_new_folio, put_new_folio,
+ 						 private, folio, &dst, mode,
+ 						 reason, ret_folios);
++			cxl_account_stat(offload_unmap_call_accu, offload_unmap_call_cnt,
++					 folio_start_ns, 1);
++			/* Ordinary unmap includes allocation, locks and PTE removal. */
++			migrate_profile_record(copy_mode, reason, MP_UNMAP_PREP,
++					       ktime_get_ns() - folio_start_ns, 1);
+ 			/*
+ 			 * The rules are:
+ 			 *	Success: folio will be freed
+@@ -3602,8 +3678,23 @@ migrate_pages_batch_orig(struct list_head *from, new_folio_t get_new_folio,
+ 	stats->nr_thp_failed += thp_retry;
+ 	stats->nr_failed_pages += nr_retry_pages;
+ move:
+-	/* Flush TLBs for all unmapped folios */
++	cxl_account_stat(offload_unmap_loop_accu, offload_unmap_loop_cnt,
++			 unmap_start_ns, 1);
++	unmap_accounted = true;
++
++	/* Flush TLBs before allocating any copy request or mapping any data. */
++	phase_start_ns = ktime_get_ns();
+ 	try_to_unmap_flush();
++	migrate_profile_record(copy_mode, reason, MP_TLB_FLUSH,
++			       ktime_get_ns() - phase_start_ns, 1);
++	cxl_account_stat(offload_unmap_flush_accu, offload_unmap_flush_cnt,
++			 phase_start_ns, 1);
++
++	move_start_ns = ktime_get_ns();
++	if (!list_empty(&unmap_folios)) {
++		copy = migrate_copy_alloc(copy_mode, reason);
++		migrate_copy_batch_sync(copy, &unmap_folios, &dst_folios);
++	}
+ 
+ 	retry = 1;
+ 	for (pass = 0; pass < nr_pass && retry; pass++) {
+@@ -3611,17 +3702,43 @@ move:
+ 		thp_retry = 0;
+ 		nr_retry_pages = 0;
+ 
++		copy_index = 0;
+ 		dst = list_first_entry(&dst_folios, struct folio, lru);
+ 		dst2 = list_next_entry(dst, lru);
+ 		list_for_each_entry_safe(folio, folio2, &unmap_folios, lru) {
++			struct migrate_copy_pair *pair = NULL;
++
+ 			is_thp = folio_test_large(folio) &&
+ 				 folio_test_pmd_mappable(folio);
+ 			nr_pages = folio_nr_pages(folio);
+ 
+ 			cond_resched();
+ 
+-			rc = migrate_folio_move(put_new_folio, private, folio,
+-						dst, mode, reason, ret_folios);
++			/*
++			 * Copy pairs follow the original list order. On a move retry,
++			 * use the normal CPU copy again: a transient extra reference
++			 * may have allowed the source contents to change.
++			 */
++			if (!pass && copy && copy_index < copy->nr &&
++			    copy->pairs[copy_index].src == folio) {
++				pair = &copy->pairs[copy_index++];
++				VM_BUG_ON(pair->dst != dst);
++			}
++			folio_start_ns = ktime_get_ns();
++			if (pair && pair->status) {
++				migrate_copy_undo(folio, dst, put_new_folio,
++						  private, ret_folios);
++				rc = -EIO;
++			} else {
++				rc = __migrate_folio_move(put_new_folio, private,
++							  folio, dst, mode, reason,
++							  ret_folios, pair != NULL);
++			}
++			migrate_profile_record(copy_mode, reason,
++					       pair ? MP_REMAP : MP_SKIPPED_MOVE,
++					       ktime_get_ns() - folio_start_ns, 1);
++			cxl_account_stat(offload_move_call_accu, offload_move_call_cnt,
++					 folio_start_ns, 1);
+ 			/*
+ 			 * The rules are:
+ 			 *	Success: folio will be freed
+@@ -3652,8 +3769,14 @@ move:
+ 	stats->nr_thp_failed += thp_retry;
+ 	stats->nr_failed_pages += nr_retry_pages;
+ 
++	cxl_account_stat(offload_move_loop_accu, offload_move_loop_cnt,
++			 move_start_ns, 1);
+ 	rc = rc_saved ?: nr_failed;
+ out:
++	if (!unmap_accounted)
++		cxl_account_stat(offload_unmap_loop_accu, offload_unmap_loop_cnt,
++				 unmap_start_ns, 1);
++	phase_start_ns = ktime_get_ns();
+ 	/* Cleanup remaining folios */
+ 	dst = list_first_entry(&dst_folios, struct folio, lru);
+ 	dst2 = list_next_entry(dst, lru);
+@@ -3661,15 +3784,26 @@ out:
+ 		int old_page_state = 0;
+ 		struct anon_vma *anon_vma = NULL;
+ 
++		folio_start_ns = ktime_get_ns();
+ 		__migrate_folio_extract(dst, &old_page_state, &anon_vma);
+ 		migrate_folio_undo_src(folio, old_page_state & PAGE_WAS_MAPPED,
+ 				       anon_vma, true, ret_folios);
+ 		list_del(&dst->lru);
+ 		migrate_folio_undo_dst(dst, true, put_new_folio, private);
++		cxl_account_stat(offload_move_clean_call_accu, offload_move_clean_call_cnt,
++				 folio_start_ns, 1);
+ 		dst = dst2;
+ 		dst2 = list_next_entry(dst, lru);
+ 	}
+ 
++	migrate_profile_record(copy_mode, reason, MP_CLEANUP,
++			       ktime_get_ns() - phase_start_ns, 1);
++	cxl_account_stat(offload_move_clean_loop_accu, offload_move_clean_loop_cnt,
++			 phase_start_ns, 1);
++	/* Hardware resources were already released before the first move. */
++	migrate_copy_release(copy);
++	migrate_profile_record(copy_mode, reason, MP_BATCH,
++			       ktime_get_ns() - batch_start_ns, 1);
+ 	return rc;
+ }
+ 
+diff --git a/mm/migrate_copy.c b/mm/migrate_copy.c
+index db9b7a8375010a04a54385b937ad4398fa76789c..edeba7cad92bbcc6874e65ae0bf1227722ee9b4f 100644
+--- a/mm/migrate_copy.c
++++ b/mm/migrate_copy.c
+@@ -98,6 +98,7 @@ void migrate_copy_prepare_early(struct migrate_copy_batch *batch,
+ 	int ret;
+ 
+ 	if (!batch || batch->submitted || batch->early_attempted ||
++	    batch->single_chunk ||
+ 	    (batch->mode & MIGRATE_COPY_BACKEND_MASK) != MIGRATE_COPY_DSA ||
+ 	    list_empty(src_folios))
+ 		return;
+@@ -248,19 +249,38 @@ int migrate_copy_wait(struct migrate_copy_batch *batch, unsigned int index)
+ 	return ret;
+ }
+ 
+-void migrate_copy_finish(struct migrate_copy_batch *batch)
++static void migrate_copy_release_provider(struct migrate_copy_batch *batch)
+ {
+ 	u64 start_ns;
+ 
+-	if (!batch)
+-		return;
+ 	if (batch->ops) {
+ 		start_ns = ktime_get_ns();
+ 		batch->ops->release(batch);
+ 		migrate_profile_add(&batch->profile, MP_RELEASE,
+ 				    ktime_get_ns() - start_ns, 1);
+ 		module_put(batch->ops->owner);
++		batch->ops = NULL;
++		batch->private = NULL;
+ 	}
++}
++
++void migrate_copy_complete(struct migrate_copy_batch *batch)
++{
++	unsigned int i;
++
++	if (!batch)
++		return;
++	/* No pair is remapped until every copy and its DMA cleanup has finished. */
++	for (i = 0; i < batch->nr; i++)
++		migrate_copy_wait(batch, i);
++	migrate_copy_release_provider(batch);
++}
++
++void migrate_copy_finish(struct migrate_copy_batch *batch)
++{
++	if (!batch)
++		return;
++	migrate_copy_release_provider(batch);
+ 	migrate_profile_merge(batch->mode, batch->reason, &batch->profile);
+ 	memset(&batch->profile, 0, sizeof(batch->profile));
+ 	batch->ops = NULL;
+@@ -268,6 +288,7 @@ void migrate_copy_finish(struct migrate_copy_batch *batch)
+ 	batch->nr = 0;
+ 	batch->submitted = false;
+ 	batch->early_attempted = false;
++	batch->single_chunk = false;
+ }
+ 
+ void migrate_copy_release(struct migrate_copy_batch *batch)
+diff --git a/tools/dsa/setup-migration.sh b/tools/dsa/setup-migration.sh
+index 3be25778a62c6c191f37d845299c694b7fef54c4..135229d1782a24e79f60c755978bc7a5df980ae5 100755
+--- a/tools/dsa/setup-migration.sh
++++ b/tools/dsa/setup-migration.sh
+@@ -9,6 +9,7 @@ apply=0
+ list_only=0
+ chunk_pages=16
+ wq_size=0
++requested_max_batch_size=0
+ devices=()
+ declare -A planned_wq planned_group planned_engines
+ 
+@@ -23,6 +24,9 @@ Options:
+   --device NAME      Explicitly select a device; may be repeated.
+   --chunk-pages N    Match idxd_migrate.chunk_pages (1..128; default 16).
+   --wq-size N        Queue entries (default ceil(512 / chunk-pages)).
++  --max-batch-size N Maximum children per hardware BATCH (power of two).
++                     Default: round chunk-pages up to a power of two, min 2.
++                     Use 512 to support mode 4 outer batches through 512.
+   --apply            Configure and enable the selected resources as root.
+   --help             Show this help.
+ 
+@@ -75,14 +79,14 @@ while (($#)); do
+ 		devices+=("$2")
+ 		shift 2
+ 		;;
+-	--chunk-pages|--wq-size)
++	--chunk-pages|--wq-size|--max-batch-size)
+ 		(($# >= 2)) || die "$1 needs a value"
+ 		positive_arg "$1" "$2"
+-		if [[ $1 == --chunk-pages ]]; then
+-			chunk_pages=$((10#$2))
+-		else
+-			wq_size=$((10#$2))
+-		fi
++		case $1 in
++		--chunk-pages) chunk_pages=$((10#$2)) ;;
++		--wq-size) wq_size=$((10#$2)) ;;
++		--max-batch-size) requested_max_batch_size=$((10#$2)) ;;
++		esac
+ 		shift 2
+ 		;;
+ 	--help|-h) usage; exit 0 ;;
+@@ -100,6 +104,13 @@ max_batch_size=2
+ while ((max_batch_size < chunk_pages)); do
+ 	max_batch_size=$((max_batch_size * 2))
+ done
++if ((requested_max_batch_size)); then
++	(( (requested_max_batch_size & (requested_max_batch_size - 1)) == 0 )) ||
++		die "--max-batch-size must be a power of two"
++	((requested_max_batch_size >= max_batch_size)) ||
++		die "--max-batch-size must be at least $max_batch_size for chunk_pages=$chunk_pages"
++	max_batch_size=$requested_max_batch_size
++fi
+ 
+ list_devices()
+ {
+@@ -160,7 +171,7 @@ plan_device()
+ 	(( $(read_uint "$path/max_transfer_size") >= 4096 )) ||
+ 		die "$device cannot transfer 4096 bytes"
+ 	(( $(read_uint "$path/max_batch_size") >= max_batch_size )) ||
+-		die "$device cannot support chunk_pages=$chunk_pages"
++		die "$device cannot support max_batch_size=$max_batch_size"
+ 	for queue in "$sysfs"/wq"$id".*; do
+ 		group_id=$(read_attr "$queue/group_id")
+ 		queue_size=$(read_uint "$queue/size")
+@@ -231,8 +242,9 @@ for device in "${devices[@]}"; do
+ 	[[ ${planned_wq[$device]} == "$old_wq" && ${planned_group[$device]} == "$old_group" &&
+ 		${planned_engines[$device]} == "$old_engines" ]] ||
+ 		die "$device resources changed during planning; rerun after other configuration activity stops"
+-	printf '%s: NUMA node %s, %s, group %s, %s entries, chunk_pages=%s\n' \
+-		"$device" "$(read_attr "$sysfs/$device/numa_node")" "$old_wq" "$old_group" "$wq_size" "$chunk_pages"
++	printf '%s: NUMA node %s, %s, group %s, %s entries, chunk_pages=%s, max_batch_size=%s\n' \
++		"$device" "$(read_attr "$sysfs/$device/numa_node")" "$old_wq" "$old_group" \
++		"$wq_size" "$chunk_pages" "$max_batch_size"
+ 	read -r -a engines <<< "$old_engines"
+ 	for engine in "${engines[@]}"; do
+ 		run accel-config config-engine "$device/$engine" "--group-id=$old_group"

@@ -1,0 +1,634 @@
+Subject: [PATCH 03/11] split phase remap cpu
+
+Separate copy from mapping restoration. The CPU provider completes copies synchronously.
+
+diff --git a/mm/Makefile b/mm/Makefile
+index be79a99b15c4529c12d93c8757c5262d409e7f07..7aa04536336dc24e6e40cb1b22d38788c724cff4 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -91,7 +91,7 @@ obj-$(CONFIG_KMSAN)	+= kmsan/
+ obj-$(CONFIG_FAILSLAB) += failslab.o
+ obj-$(CONFIG_FAIL_PAGE_ALLOC) += fail_page_alloc.o
+ obj-$(CONFIG_MEMTEST)		+= memtest.o
+-obj-$(CONFIG_MIGRATION) += migrate.o migrate_profile.o
++obj-$(CONFIG_MIGRATION) += migrate.o migrate_copy.o migrate_profile.o
+ obj-$(CONFIG_NUMA) += memory-tiers.o
+ obj-$(CONFIG_DEVICE_MIGRATION) += migrate_device.o
+ obj-$(CONFIG_TRANSPARENT_HUGEPAGE) += huge_memory.o khugepaged.o
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 621a9ed5c1c7f96967373436f0843ce05019b053..c214d1f893e55019cabf9b88d456c533b222b62b 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1072,6 +1072,68 @@ out:
+ 	return rc;
+ }
+ 
++static int move_to_new_folio_skip_copy(struct folio *dst, struct folio *src,
++				       enum migrate_mode mode)
++{
++	int rc = MIGRATEPAGE_SUCCESS;
++	bool is_lru = !__folio_test_movable(src);
++
++	VM_BUG_ON_FOLIO(!folio_test_locked(src), src);
++	VM_BUG_ON_FOLIO(!folio_test_locked(dst), dst);
++
++	if (likely(is_lru)) {
++		struct address_space *mapping = folio_mapping(src);
++		if (!mapping) {
++			// OK
++			int expected_count =
++					folio_expected_refs(mapping, src);
++
++			/* References may have changed while the copy was in flight. */
++			if (folio_ref_count(src) != expected_count)
++				return -EAGAIN;
++			rc = __folio_migrate_mapping(mapping, dst, src,
++						     expected_count);
++			if (rc)
++				return rc;
++
++			folio_migrate_flags(dst, src);
++
++		} else {
++			return -EOPNOTSUPP;
++		}
++	} else {
++		return -EOPNOTSUPP;
++	}
++
++	/*
++	 * When successful, old pagecache src->mapping must be cleared before
++	 * src is freed; but stats require that PageAnon be left as PageAnon.
++	 */
++	if (rc == MIGRATEPAGE_SUCCESS) {
++		if (__folio_test_movable(src)) {
++			VM_BUG_ON_FOLIO(!folio_test_isolated(src), src);
++
++			/*
++			 * We clear PG_movable under page_lock so any compactor
++			 * cannot try to migrate this page.
++			 */
++			folio_clear_isolated(src);
++		}
++
++		/*
++		 * Anonymous and movable src->mapping will be cleared by
++		 * free_pages_prepare so don't reset it here for keeping
++		 * the type to work PageAnon, for example.
++		 */
++		if (!folio_mapping_flags(src))
++			src->mapping = NULL;
++
++		if (likely(!folio_is_zone_device(dst)))
++			flush_dcache_folio(dst);
++	}
++	return rc;
++}
++
+ /*
+  * To record some information during migration, we use unused private
+  * field of struct folio of the newly allocated destination folio.
+@@ -1513,6 +1575,102 @@ out:
+ 	return rc;
+ }
+ 
++/* Migrate the folio to the newly allocated folio in dst. */
++static int migrate_folio_move_skip_copy(free_folio_t put_new_folio,
++					unsigned long private,
++					struct folio *src, struct folio *dst,
++					enum migrate_mode mode,
++					enum migrate_reason reason,
++					struct list_head *ret)
++{
++	u64 step_start_ns;
++	int rc;
++	int old_page_state = 0;
++	struct anon_vma *anon_vma = NULL;
++	bool is_lru = !__folio_test_movable(src);
++
++	__migrate_folio_extract(dst, &old_page_state, &anon_vma);
++	list_del(&dst->lru);
++
++	step_start_ns = ktime_get_ns();
++	rc = move_to_new_folio_skip_copy(dst, src, mode);
++	cxl_account_stat(offload_move_copy_accu, offload_move_copy_cnt,
++			 step_start_ns, 1);
++
++	if (rc)
++		goto out;
++
++	if (unlikely(!is_lru))
++		goto out_unlock_both;
++
++	/*
++	 * When successful, push dst to LRU immediately: so that if it
++	 * turns out to be an mlocked page, remove_migration_ptes() will
++	 * automatically build up the correct dst->mlock_count for it.
++	 *
++	 * We would like to do something similar for the old page, when
++	 * unsuccessful, and other cases when a page has been temporarily
++	 * isolated from the unevictable LRU: but this case is the easiest.
++	 */
++	step_start_ns = ktime_get_ns();
++	folio_add_lru(dst);
++	cxl_account_stat(offload_add_dst_lru_accu, offload_add_dst_lru_cnt,
++			 step_start_ns, 1);
++
++	if (old_page_state & PAGE_WAS_MLOCKED) {
++		step_start_ns = ktime_get_ns();
++		lru_add_drain();
++		cxl_account_stat(offload_lru_add_drain_accu, offload_lru_add_drain_cnt,
++				 step_start_ns, 1);
++	}
++
++	if (old_page_state & PAGE_WAS_MAPPED) {
++		step_start_ns = ktime_get_ns();
++		remove_migration_ptes(src, dst, false);
++		cxl_account_stat(offload_move_remove_pte_accu, offload_move_remove_pte_cnt,
++				 step_start_ns, 1);
++	}
++
++out_unlock_both:
++	step_start_ns = ktime_get_ns();
++	folio_unlock(dst);
++	cxl_account_stat(offload_move_unlock_dst_accu, offload_move_unlock_dst_cnt,
++			 step_start_ns, 1);
++	set_page_owner_migrate_reason(&dst->page, reason);
++	/*
++	 * If migration is successful, decrease refcount of dst,
++	 * which will not free the page because new page owner increased
++	 * refcounter.
++	 */
++	folio_put(dst);
++
++	/*
++	 * A folio that has been migrated has all references removed
++	 * and will be freed.
++	 */
++	list_del(&src->lru);
++	/* Drop an anon_vma reference if we took one */
++	if (anon_vma)
++		put_anon_vma(anon_vma);
++
++	step_start_ns = ktime_get_ns();
++	folio_unlock(src);
++	cxl_account_stat(offload_move_unlock_src_accu, offload_move_unlock_src_cnt,
++			 step_start_ns, 1);
++
++	step_start_ns = ktime_get_ns();
++	migrate_folio_done(src, reason);
++	cxl_account_stat(offload_migrate_folio_done_accu, offload_migrate_folio_done_cnt,
++			 step_start_ns, 1);
++
++	return rc;
++out:
++	migrate_folio_undo_src(src, old_page_state & PAGE_WAS_MAPPED, anon_vma,
++			       true, ret);
++	migrate_folio_undo_dst(dst, true, put_new_folio, private);
++
++	return rc;
++}
+ /* Migrate the folio to the newly allocated folio in dst. */
+ static int migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ 			      struct folio *src, struct folio *dst,
+@@ -2384,6 +2542,157 @@ out:
+ 	return nr_failed;
+ }
+ 
++/* A failed copy still owns locked folios and installed migration entries. */
++static void migrate_copy_undo(struct folio *src, struct folio *dst,
++			     free_folio_t put_new_folio, unsigned long private,
++			     struct list_head *ret_folios)
++{
++	struct anon_vma *anon_vma = NULL;
++	int old_page_state = 0;
++
++	__migrate_folio_extract(dst, &old_page_state, &anon_vma);
++	migrate_folio_undo_src(src, old_page_state & PAGE_WAS_MAPPED,
++			       anon_vma, true, ret_folios);
++	list_del(&dst->lru);
++	migrate_folio_undo_dst(dst, true, put_new_folio, private);
++}
++
++static bool migrate_copy_eligible(struct migrate_copy_batch *copy,
++				  struct folio *src, struct folio *dst)
++{
++	struct address_space *mapping = folio_mapping(src);
++
++	if (!copy || folio_test_large(src) || folio_test_large(dst) ||
++	    __folio_test_movable(src) || mapping ||
++	    folio_test_writeback(src) ||
++	    folio_ref_count(src) != folio_expected_refs(mapping, src))
++		return false;
++
++	/* First DSA milestone: anonymous promotion on the SPR SNC topology. */
++	if (copy->mode & MIGRATE_COPY_DSA)
++		return folio_test_anon(src) && folio_nid(src) == 2 &&
++		       (folio_nid(dst) == 0 || folio_nid(dst) == 1);
++	return true;
++}
++
++static int sliced_copy_issue(struct list_head *unmap_folios,
++			     struct list_head *dst_folios,
++			     struct list_head *src_done_folios,
++			     struct list_head *dst_done_folios,
++			     struct list_head *src_skipped_folios,
++			     struct list_head *dst_skipped_folios,
++			     struct migrate_copy_batch *copy)
++{
++	struct folio *src, *src2, *dst;
++	int count = 0;
++
++	list_for_each_entry_safe(src, src2, unmap_folios, lru) {
++		VM_BUG_ON(list_empty(dst_folios));
++		dst = list_first_entry(dst_folios, struct folio, lru);
++		VM_BUG_ON_FOLIO(!folio_test_locked(src), src);
++		VM_BUG_ON_FOLIO(!folio_test_locked(dst), dst);
++
++		if (migrate_copy_eligible(copy, src, dst) &&
++		    !migrate_copy_add(copy, dst, src)) {
++			list_move_tail(&src->lru, src_done_folios);
++			list_move_tail(&dst->lru, dst_done_folios);
++		} else {
++			list_move_tail(&src->lru, src_skipped_folios);
++			list_move_tail(&dst->lru, dst_skipped_folios);
++		}
++		count++;
++	}
++	VM_BUG_ON(!list_empty(dst_folios));
++	migrate_copy_submit(copy);
++	return count;
++}
++
++static int sliced_remap(struct migrate_pages_stats *stats, int *nr_failed,
++			struct list_head *src_done_folios,
++			struct list_head *dst_done_folios,
++			struct list_head *src_skipped_folios,
++			struct list_head *dst_skipped_folios,
++			struct migrate_copy_batch *copy, unsigned int copy_mode,
++			free_folio_t put_new_folio, unsigned long private,
++			enum migrate_mode mode, enum migrate_reason reason,
++			struct list_head *ret_folios)
++{
++	u64 folio_start_ns;
++	struct folio *src, *src2, *dst;
++	int count = 0, index = 0, rc;
++	unsigned int nr_pages;
++	bool is_thp;
++
++	list_for_each_entry_safe(src, src2, src_done_folios, lru) {
++		VM_BUG_ON(list_empty(dst_done_folios));
++		dst = list_first_entry(dst_done_folios, struct folio, lru);
++		nr_pages = folio_nr_pages(src);
++		is_thp = folio_test_large(src) && folio_test_pmd_mappable(src);
++
++		rc = copy->pairs[index++].status;
++		if (!rc && (copy->mode & OFFLOAD_COPY_BATCH_FPGA_DEBUG)) {
++			void *p_src = kmap_local_folio(src, 0);
++			void *p_dst = kmap_local_folio(dst, 0);
++
++			if (memcmp(p_src, p_dst, PAGE_SIZE)) {
++				pr_err_ratelimited("migration copy verification failed\n");
++				rc = -EIO;
++			}
++			kunmap_local(p_dst);
++			kunmap_local(p_src);
++		}
++		if (rc)
++			migrate_copy_undo(src, dst, put_new_folio, private,
++					  ret_folios);
++		else {
++			folio_start_ns = ktime_get_ns();
++			rc = migrate_folio_move_skip_copy(put_new_folio, private,
++							  src, dst, mode, reason,
++							  ret_folios);
++			migrate_profile_record(copy_mode, reason, MP_REMAP,
++					       ktime_get_ns() - folio_start_ns, 1);
++		}
++		if (!rc) {
++			stats->nr_succeeded += nr_pages;
++			stats->nr_thp_succeeded += is_thp;
++		} else {
++			(*nr_failed)++;
++			stats->nr_thp_failed += is_thp;
++			stats->nr_failed_pages += nr_pages;
++		}
++		count++;
++	}
++	VM_BUG_ON(!list_empty(dst_done_folios));
++	migrate_copy_finish(copy);
++
++	/* Filesystem, large, pinned, and otherwise unsupported folios. */
++	list_for_each_entry_safe(src, src2, src_skipped_folios, lru) {
++		VM_BUG_ON(list_empty(dst_skipped_folios));
++		dst = list_first_entry(dst_skipped_folios, struct folio, lru);
++		nr_pages = folio_nr_pages(src);
++		is_thp = folio_test_large(src) && folio_test_pmd_mappable(src);
++		folio_start_ns = ktime_get_ns();
++		rc = migrate_folio_move(put_new_folio, private, src, dst,
++					mode, reason, ret_folios);
++		migrate_profile_record(copy_mode, reason, MP_SKIPPED_MOVE,
++				       ktime_get_ns() - folio_start_ns, 1);
++		if (rc == -EAGAIN)
++			migrate_copy_undo(src, dst, put_new_folio, private,
++					  ret_folios);
++		if (!rc) {
++			stats->nr_succeeded += nr_pages;
++			stats->nr_thp_succeeded += is_thp;
++		} else {
++			(*nr_failed)++;
++			stats->nr_thp_failed += is_thp;
++			stats->nr_failed_pages += nr_pages;
++		}
++		count++;
++	}
++	VM_BUG_ON(!list_empty(dst_skipped_folios));
++	return count;
++}
++
+ //      with unmap optimization
+ static int migrate_pages_batch(struct list_head *from,
+ 			       new_folio_t get_new_folio,
+@@ -2397,6 +2706,7 @@ static int migrate_pages_batch(struct list_head *from,
+ 	u64 batch_start_ns = ktime_get_ns();
+ 	bool unmap_accounted = false;
+ 	unsigned int copy_mode = READ_ONCE(offload_mode);
++	struct migrate_copy_batch *copy = NULL;
+ 	int retry = 1;
+ 	int thp_retry = 1;
+ 	int nr_failed = 0;
+@@ -2411,8 +2721,16 @@ static int migrate_pages_batch(struct list_head *from,
+ 	LIST_HEAD(unmap_folios);
+ 	LIST_HEAD(dst_folios);
+ 
++	LIST_HEAD(src_done_folios);
++	LIST_HEAD(dst_done_folios);
++	LIST_HEAD(src_skipped_folios);
++	LIST_HEAD(dst_skipped_folios);
++
+ 	bool nosplit = (reason == MR_NUMA_MISPLACED);
+ 
++	if ((copy_mode & OFFLOAD_PIPELINE_OPT) && IS_OFFLOAD_REASON)
++		copy = migrate_copy_alloc(copy_mode, reason);
++
+ 	VM_WARN_ON_ONCE(mode != MIGRATE_ASYNC && !list_empty(from) &&
+ 			!list_is_singular(from));
+ 
+@@ -2637,59 +2955,76 @@ move:
+ 
+ 	phase_start_ns = ktime_get_ns();
+ 	retry = 1;
++	int issued_cnt = 0;
+ 	for (pass = 0; pass < nr_pass && retry; pass++) {
+ 		retry = 0;
+ 		thp_retry = 0;
+ 		nr_retry_pages = 0;
+ 
+-		dst = list_first_entry(&dst_folios, struct folio, lru);
+-		dst2 = list_next_entry(dst, lru);
+-		list_for_each_entry_safe(folio, folio2, &unmap_folios,
+-					 lru) {
+-			is_thp = folio_test_large(folio) &&
+-				 folio_test_pmd_mappable(folio);
+-			nr_pages = folio_nr_pages(folio);
++		if (copy_mode & OFFLOAD_PIPELINE_OPT && IS_OFFLOAD_REASON) {
++			issued_cnt += sliced_copy_issue(
++				&unmap_folios, &dst_folios, &src_done_folios,
++				&dst_done_folios, &src_skipped_folios,
++				&dst_skipped_folios, copy);
++			// never retry
++		} else {
++			dst = list_first_entry(&dst_folios, struct folio, lru);
++			dst2 = list_next_entry(dst, lru);
++			list_for_each_entry_safe(folio, folio2, &unmap_folios,
++						 lru) {
++				is_thp = folio_test_large(folio) &&
++					 folio_test_pmd_mappable(folio);
++				nr_pages = folio_nr_pages(folio);
+ 
+-			cond_resched();
++				cond_resched();
+ 
+-			folio_start_ns = ktime_get_ns();
+-			rc = migrate_folio_move(put_new_folio, private,
+-						folio, dst, mode,
+-						reason, ret_folios);
+-			cxl_account_stat(offload_move_call_accu, offload_move_call_cnt,
+-					 folio_start_ns, 1);
+-			/*
+-			* The rules are:
+-			*	Success: folio will be freed
+-			*	-EAGAIN: stay on the unmap_folios list
+-			*	Other errno: put on ret_folios list
+-			*/
+-			switch (rc) {
+-			case -EAGAIN:
+-				if (copy_mode & MIGRATE_COPY_BACKEND_MASK) {
++				folio_start_ns = ktime_get_ns();
++				rc = migrate_folio_move(put_new_folio, private,
++							folio, dst, mode,
++							reason, ret_folios);
++				cxl_account_stat(offload_move_call_accu, offload_move_call_cnt,
++						 folio_start_ns, 1);
++				/*
++				* The rules are:
++				*	Success: folio will be freed
++				*	-EAGAIN: stay on the unmap_folios list
++				*	Other errno: put on ret_folios list
++				*/
++				switch (rc) {
++				case -EAGAIN:
++					if (copy_mode & MIGRATE_COPY_BACKEND_MASK) {
++						nr_failed++;
++						stats->nr_thp_failed += is_thp;
++						stats->nr_failed_pages += nr_pages;
++					} else {
++						retry++;
++						thp_retry += is_thp;
++						nr_retry_pages += nr_pages;
++					}
++					break;
++				case MIGRATEPAGE_SUCCESS:
++					stats->nr_succeeded += nr_pages;
++					stats->nr_thp_succeeded += is_thp;
++				break;
++				default:
+ 					nr_failed++;
+ 					stats->nr_thp_failed += is_thp;
+ 					stats->nr_failed_pages += nr_pages;
+-				} else {
+-					retry++;
+-					thp_retry += is_thp;
+-					nr_retry_pages += nr_pages;
++					break;
+ 				}
+-				break;
+-			case MIGRATEPAGE_SUCCESS:
+-				stats->nr_succeeded += nr_pages;
+-				stats->nr_thp_succeeded += is_thp;
+-			break;
+-			default:
+-				nr_failed++;
+-				stats->nr_thp_failed += is_thp;
+-				stats->nr_failed_pages += nr_pages;
+-				break;
++				dst = dst2;
++				dst2 = list_next_entry(dst, lru);
+ 			}
+-			dst = dst2;
+-			dst2 = list_next_entry(dst, lru);
+ 		}
+ 	}
++	int remap_cnt = 0;
++	if (copy_mode & OFFLOAD_PIPELINE_OPT && IS_OFFLOAD_REASON) {
++		remap_cnt += sliced_remap(stats, &nr_failed, &src_done_folios,
++					  &dst_done_folios, &src_skipped_folios,
++					  &dst_skipped_folios, copy, copy_mode,
++					  put_new_folio, private, mode, reason,
++					  ret_folios);
++	}
+ 	nr_failed += retry;
+ 	stats->nr_thp_failed += thp_retry;
+ 	stats->nr_failed_pages += nr_retry_pages;
+@@ -2760,6 +3095,7 @@ out:
+ 	migrate_profile_record(copy_mode, reason, MP_CLEANUP,
+ 			       elapsed_ns, 1);
+ 
++	migrate_copy_release(copy);
+ 	migrate_profile_record(copy_mode, reason, MP_BATCH,
+ 			       ktime_get_ns() - batch_start_ns, 1);
+ 	return rc;
+diff --git a/mm/migrate_copy.c b/mm/migrate_copy.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d93d294ec117d0197a6956c86e3b6cdb236ae8bf
+--- /dev/null
++++ b/mm/migrate_copy.c
+@@ -0,0 +1,128 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Copy providers for the batched migration pipeline. */
++#include <linux/atomic.h>
++#include <linux/init.h>
++#include <linux/ktime.h>
++#include <linux/migrate_copy.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++
++static atomic64_t cpu_pages = ATOMIC64_INIT(0);
++static atomic64_t cxl_pages = ATOMIC64_INIT(0);
++static atomic64_t dsa_pages = ATOMIC64_INIT(0);
++static atomic64_t fallback_batches = ATOMIC64_INIT(0);
++static atomic64_t fallback_pages = ATOMIC64_INIT(0);
++static atomic64_t copy_errors = ATOMIC64_INIT(0);
++
++struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason)
++{
++	struct migrate_copy_batch *batch;
++
++	/* Migration may run under reclaim; do not recurse into reclaim here. */
++	batch = kzalloc(sizeof(*batch), GFP_NOWAIT | __GFP_NOWARN);
++	if (batch) {
++		batch->mode = mode;
++		batch->reason = reason;
++	}
++	return batch;
++}
++
++int migrate_copy_add(struct migrate_copy_batch *batch, struct folio *dst,
++		     struct folio *src)
++{
++	struct migrate_copy_pair *pair;
++
++	if (!batch || batch->submitted || batch->nr == MIGRATE_COPY_MAX_PAIRS)
++		return -ENOSPC;
++
++	pair = &batch->pairs[batch->nr++];
++	pair->src = src;
++	pair->dst = dst;
++	pair->status = -EINPROGRESS;
++	return 0;
++}
++
++static int migrate_copy_cpu(struct migrate_copy_batch *batch,
++			    struct migrate_copy_pair *pair, bool fallback)
++{
++	unsigned int nr_pages = folio_nr_pages(pair->src);
++	u64 start_ns = ktime_get_ns();
++	int ret = folio_mc_copy(pair->dst, pair->src);
++
++	migrate_profile_add(&batch->profile,
++			    fallback ? MP_CPU_FALLBACK : MP_CPU_COPY,
++			    ktime_get_ns() - start_ns, nr_pages);
++	if (ret) {
++		atomic64_inc(&copy_errors);
++		migrate_profile_count(&batch->profile, MPE_COPY_ERRORS, 1);
++	} else {
++		atomic64_add(nr_pages, &cpu_pages);
++		migrate_profile_count(&batch->profile, MPE_CPU_PAGES, nr_pages);
++		if (fallback) {
++			atomic64_add(nr_pages, &fallback_pages);
++			migrate_profile_count(&batch->profile, MPE_FALLBACK_PAGES,
++					      nr_pages);
++		}
++	}
++	return ret;
++}
++
++void migrate_copy_submit(struct migrate_copy_batch *batch)
++{
++	unsigned int backend;
++	u64 start_ns;
++	int i;
++
++	if (!batch || !batch->nr)
++		return;
++	backend = batch->mode & MIGRATE_COPY_BACKEND_MASK;
++	if (backend) {
++		atomic64_inc(&fallback_batches);
++		migrate_profile_count(&batch->profile, MPE_FALLBACK_BATCHES, 1);
++	}
++	start_ns = ktime_get_ns();
++	for (i = 0; i < batch->nr; i++)
++		batch->pairs[i].status = migrate_copy_cpu(batch, &batch->pairs[i],
++						       backend);
++	migrate_profile_add(&batch->profile, MP_SUBMIT,
++			    ktime_get_ns() - start_ns, 1);
++}
++
++void migrate_copy_finish(struct migrate_copy_batch *batch)
++{
++	if (!batch)
++		return;
++	migrate_profile_merge(batch->mode, batch->reason, &batch->profile);
++	memset(&batch->profile, 0, sizeof(batch->profile));
++	batch->nr = 0;
++	batch->submitted = false;
++}
++
++void migrate_copy_release(struct migrate_copy_batch *batch)
++{
++	migrate_copy_finish(batch);
++	kfree(batch);
++}
++
++static int migrate_copy_stats_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "cpu_pages %lld\ncxl_pages %lld\ndsa_pages %lld\n"
++		   "fallback_batches %lld\nfallback_pages %lld\ncopy_errors %lld\n",
++		   atomic64_read(&cpu_pages), atomic64_read(&cxl_pages),
++		   atomic64_read(&dsa_pages), atomic64_read(&fallback_batches),
++		   atomic64_read(&fallback_pages), atomic64_read(&copy_errors));
++	return 0;
++}
++
++static int __init migrate_copy_init(void)
++{
++	if (!proc_create_single("migrate_copy_stats", 0444, NULL,
++				migrate_copy_stats_show))
++		return -ENOMEM;
++	return 0;
++}
++late_initcall(migrate_copy_init);

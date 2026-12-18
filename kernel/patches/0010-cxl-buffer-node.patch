@@ -1,0 +1,160 @@
+Subject: [PATCH 10/11] cxl buffer node
+
+Allow the operator to select the CXL buffer node before first allocation.
+
+diff --git a/Documentation/ABI/testing/procfs-cxl_buffer_node b/Documentation/ABI/testing/procfs-cxl_buffer_node
+new file mode 100644
+index 0000000000000000000000000000000000000000..2169265d5963b2233c573a81e06107659d789be3
+--- /dev/null
++++ b/Documentation/ABI/testing/procfs-cxl_buffer_node
+@@ -0,0 +1,14 @@
++What:		/proc/cxl_buffer_node
++Description:
++		NUMA node for the Type2 FPGA hint and CXL data buffers. The
++		default is 2. On SPR4 with SNC disabled the CXL memory is on
++		node 1. Write its decimal node ID before selecting an FPGA copy
++		mode or opening any migration buffer proc file (including
++		/proc/hint_buf). Reading this selector does not allocate buffers.
++
++		The administrator must select the memory attached to the copy
++		engine. The driver checks that the node is online and has memory.
++		Allocations for these buffers are confined to that node.
++		Changing nodes after allocation returns EBUSY, even after switching
++		back to CPU mode. Rewriting the selected node is allowed.
++		This setting is independent of the page promotion target.
+diff --git a/drivers/m5/cxl_migrate.c b/drivers/m5/cxl_migrate.c
+index 462d15cb4b251d480b4a14c9e2fcc040318bbb02..5330253645d1655e3d1d4cfb2c954100b8224b27 100644
+--- a/drivers/m5/cxl_migrate.c
++++ b/drivers/m5/cxl_migrate.c
+@@ -28,7 +28,6 @@
+ #include <linux/migrate_copy.h>
+ #include <linux/mutex.h>
+ 
+-#define CXL_NODE 2
+ #define SPIN_CHECK_LIMIT 1000000
+ 
+ int copy_type = 0;
+@@ -66,10 +65,55 @@ static volatile uint64_t *pci_vaddr_ptr;
+ /* The FPGA exposes one global pair buffer and completion stream. */
+ static DEFINE_MUTEX(cxl_buffer_lock);
+ static DEFINE_MUTEX(cxl_copy_lock);
++/* Protected by cxl_buffer_lock and fixed once the buffers are published. */
++static int cxl_buffer_node = 2;
+ static bool cxl_buffers_ready;
+ static bool cxl_engine_ready;
+ static int cxl_prepare_buffers(bool setup_engine);
+ 
++static ssize_t cxl_buffer_node_read(struct file *file, char __user *buf,
++				    size_t count, loff_t *ppos)
++{
++	char value[16];
++	int len;
++
++	mutex_lock(&cxl_buffer_lock);
++	len = scnprintf(value, sizeof(value), "%d\n", cxl_buffer_node);
++	mutex_unlock(&cxl_buffer_lock);
++	return simple_read_from_buffer(buf, count, ppos, value, len);
++}
++
++static ssize_t cxl_buffer_node_write(struct file *file, const char __user *buf,
++				     size_t count, loff_t *ppos)
++{
++	int nid, ret;
++
++	/* kstrtoint_from_user() would truncate an oversized input. */
++	if (!count || count >= 16)
++		return -EINVAL;
++	ret = kstrtoint_from_user(buf, count, 10, &nid);
++	if (ret)
++		return ret;
++	if (nid < 0 || nid >= MAX_NUMNODES)
++		return -EINVAL;
++
++	mutex_lock(&cxl_buffer_lock);
++	if (cxl_buffers_ready && nid != cxl_buffer_node)
++		ret = -EBUSY;
++	else if (!node_online(nid) || !node_state(nid, N_MEMORY))
++		ret = -ENODEV;
++	else
++		cxl_buffer_node = nid;
++	mutex_unlock(&cxl_buffer_lock);
++
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct proc_ops cxl_buffer_node_ops = {
++	.proc_read = cxl_buffer_node_read,
++	.proc_write = cxl_buffer_node_write,
++};
++
+ static int cxl_buffer_open(struct inode *inode, struct file *file)
+ {
+ 	/* Opening the legacy buffer ABI is an explicit request for buffers. */
+@@ -708,7 +752,7 @@ static struct proc_ops tpm_stat_file_op = {
+  * Memory Allocation Functions
+  * ****************************
+ */
+-static unsigned long allocate_tracer_region(int nid, int page_cnt,
++static unsigned long allocate_tracer_region(int nid, int page_cnt, gfp_t gfp,
+ 					    uint64_t *pa_ret,
+ 					    uint32_t **va_ptr_ret)
+ {
+@@ -721,7 +765,7 @@ static unsigned long allocate_tracer_region(int nid, int page_cnt,
+ 
+ 	//unsigned long page_cnt = ALIGN(TRACER_REGION_SIZE, PAGE_SIZE) / PAGE_SIZE;
+ 	struct page *head = NULL;
+-	head = alloc_contig_pages(page_cnt, GFP_KERNEL | __GFP_ZERO, nid, NULL);
++	head = alloc_contig_pages(page_cnt, gfp, nid, NULL);
+ 
+ 	if (!head)
+ 		return 0;
+@@ -844,7 +888,12 @@ static void cxl_free_buffers(void)
+ 
+ static int cxl_alloc_buffer(addr_struct_t *buf, int nid, int pages)
+ {
+-	if (!allocate_tracer_region(nid, pages, &buf->pa, &buf->va))
++	gfp_t gfp = GFP_KERNEL | __GFP_ZERO;
++
++	/* A fallback to DRAM would put the doorbell outside the CXL device. */
++	if (buf == &hint_buf || buf == &cxl_buf)
++		gfp |= __GFP_THISNODE;
++	if (!allocate_tracer_region(nid, pages, gfp, &buf->pa, &buf->va))
+ 		return -ENOMEM;
+ 	buf->pfn = PHYS_PFN(buf->pa);
+ 	return 0;
+@@ -857,15 +906,15 @@ static int cxl_prepare_buffers(bool setup_engine)
+ 
+ 	mutex_lock(&cxl_buffer_lock);
+ 	if (!cxl_buffers_ready) {
+-		if (!node_state(CXL_NODE, N_MEMORY)) {
++		if (!node_state(cxl_buffer_node, N_MEMORY)) {
+ 			ret = -ENODEV;
+ 			goto out;
+ 		}
+ 		if (cxl_alloc_buffer(&mig_done_buf, 0, NUM_MIG_DONE_PAGES) ||
+-		    cxl_alloc_buffer(&hint_buf, CXL_NODE, NUM_HINT_PAGES) ||
++		    cxl_alloc_buffer(&hint_buf, cxl_buffer_node, NUM_HINT_PAGES) ||
+ 		    cxl_alloc_buffer(&src_buf, 0, NUM_SRC_ADDR_PAGE) ||
+ 		    cxl_alloc_buffer(&dst_buf, 0, NUM_DST_ADDR_PAGE) ||
+-		    cxl_alloc_buffer(&cxl_buf, CXL_NODE, NUM_CXL_BUF_PAGE) ||
++		    cxl_alloc_buffer(&cxl_buf, cxl_buffer_node, NUM_CXL_BUF_PAGE) ||
+ 		    cxl_alloc_buffer(&host_buf, 0, NUM_HOST_BUF_PAGE)) {
+ 			cxl_free_buffers();
+ 			ret = -ENOMEM;
+@@ -1328,12 +1377,16 @@ int init_module_migrater(void)
+ 		return -ENOMEM;
+ 	}
+ 
++	if (!proc_create("cxl_buffer_node", 0644, NULL, &cxl_buffer_node_ops))
++		return -ENOMEM;
++
+ 	pr_info("done init cxl_migrate\n");
+ 	return 0;
+ }
+ 
+ void cleanup_module_migrater(void)
+ {
++	remove_proc_entry("cxl_buffer_node", NULL);
+ 	remove_proc_entry("cxl_migrate_pfn", NULL);
+ 	remove_proc_entry("cxl_migrate_mode", NULL);
+ 	remove_proc_entry("hppb_src_addr_buf", NULL);

@@ -1,0 +1,324 @@
+Subject: [PATCH 05/11] legacy slicing
+
+Add the separate, optional slice-based scheduling path. The evaluation uses the pipeline.
+
+diff --git a/mm/migrate.c b/mm/migrate.c
+index b7bda565c8f2b790e773f24368b484947e00a06a..03f37454c5a6f618bd42963307994df40e5309c2 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -2694,6 +2694,299 @@ static int sliced_remap(struct migrate_pages_stats *stats, int *nr_failed,
+ 	return count;
+ }
+ 
++// optmizied, with slicing and offload
++//      without unmap optimization
++static int migrate_pages_slicing_without_unmap_opt(
++	struct list_head *from, new_folio_t get_new_folio,
++	free_folio_t put_new_folio, unsigned long private,
++	enum migrate_mode mode, int reason, struct list_head *ret_folios,
++	struct list_head *split_folios, struct migrate_pages_stats *stats,
++	int nr_pass, unsigned int copy_mode)
++{
++	u64 folio_start_ns, phase_start_ns, elapsed_ns;
++	u64 batch_start_ns = ktime_get_ns();
++	int retry = 1;
++	int thp_retry = 1;
++	int nr_failed = 0;
++	int nr_retry_pages = 0;
++	int pass = 0;
++	bool is_thp = false;
++	bool is_large = false;
++	struct folio *folio, *folio2, *dst = NULL, *dst2;
++	int rc, rc_saved = 0, nr_pages;
++	LIST_HEAD(prep_unmap_folios);
++	LIST_HEAD(prep_dst_folios);
++	LIST_HEAD(unmap_folios);
++	LIST_HEAD(dst_folios);
++	LIST_HEAD(src_done_folios);
++	LIST_HEAD(dst_done_folios);
++	LIST_HEAD(src_skipped_folios);
++	LIST_HEAD(dst_skipped_folios);
++
++	bool nosplit = (reason == MR_NUMA_MISPLACED);
++	int unmap_cnt = 0;
++	int issued_cnt = 0;
++	int remap_cnt = 0;
++	int sliced_size = offload_migrate_slice_size;
++	struct migrate_copy_batch *copy = migrate_copy_alloc(copy_mode, reason);
++
++	VM_WARN_ON_ONCE(mode != MIGRATE_ASYNC && !list_empty(from) &&
++			!list_is_singular(from));
++
++	for (pass = 0; pass < nr_pass && retry; pass++) {
++		retry = 0;
++		thp_retry = 0;
++		nr_retry_pages = 0;
++		unmap_cnt = 0;
++		remap_cnt = 0;
++		issued_cnt = 0;
++
++
++		list_for_each_entry_safe(folio, folio2, from, lru) {
++			is_large = folio_test_large(folio);
++			is_thp = is_large && folio_test_pmd_mappable(folio);
++			nr_pages = folio_nr_pages(folio);
++
++			cond_resched();
++			// check 1
++			if (nr_pages > 2 &&
++			    !list_empty(&folio->_deferred_list)) {
++				if (!try_split_folio(folio, split_folios,
++						     mode)) {
++					pr_err("nr_failed split\n");
++					nr_failed++;
++					stats->nr_thp_failed += is_thp;
++					stats->nr_thp_split += is_thp;
++					stats->nr_split++;
++					continue;
++				}
++			}
++
++			// check 2
++			if (!thp_migration_supported() && is_thp) {
++				pr_err("nr_failed thp\n");
++				nr_failed++;
++				stats->nr_thp_failed++;
++				if (!try_split_folio(folio, split_folios,
++						     mode)) {
++					stats->nr_thp_split++;
++					stats->nr_split++;
++					continue;
++				}
++				stats->nr_failed_pages += nr_pages;
++				list_move_tail(&folio->lru, ret_folios);
++				continue;
++			}
++			folio_start_ns = ktime_get_ns();
++			rc = migrate_folio_unmap(get_new_folio, put_new_folio,
++						 private, folio, &dst, mode,
++						 reason, ret_folios);
++			elapsed_ns = ktime_get_ns() - folio_start_ns;
++			cxl_account_stat(offload_unmap_call_accu, offload_unmap_call_cnt,
++					 folio_start_ns, 1);
++			/* Full unmap here; split mode times its prep under this name. */
++			migrate_profile_record(copy_mode, reason, MP_UNMAP_PREP,
++					       elapsed_ns, 1);
++			/*
++			 * The rules are:
++			 *	Success: folio will be freed
++			 *	Unmap: folio will be put on unmap_folios list,
++			 *	       dst folio put on dst_folios list
++			 *	-EAGAIN: stay on the from list
++			 *	-ENOMEM: stay on the from list
++			 *	Other errno: put on ret_folios list
++			 */
++			switch (rc) {
++			case -ENOMEM:
++				/*
++				 * When memory is low, don't bother to try to migrate
++				 * other folios, move unmapped folios, then exit.
++				 */
++				pr_err("nr_failed no mem\n");
++				nr_failed++;
++				stats->nr_thp_failed += is_thp;
++				/* Large folio NUMA faulting doesn't split to retry. */
++				if (is_large && !nosplit) {
++					int ret = try_split_folio(
++						folio, split_folios, mode);
++
++					if (!ret) {
++						stats->nr_thp_split += is_thp;
++						stats->nr_split++;
++						break;
++					} else if (reason == MR_LONGTERM_PIN &&
++						   ret == -EAGAIN) {
++						/*
++						 * Try again to split large folio to
++						 * mitigate the failure of longterm pinning.
++						 */
++						pr_err("retry MR_LONGTERM_PIN\n");
++						retry++;
++						thp_retry += is_thp;
++						nr_retry_pages += nr_pages;
++						/* Undo duplicated failure counting. */
++						pr_err("nr_failed undo\n");
++						nr_failed--;
++						stats->nr_thp_failed -= is_thp;
++						break;
++					}
++				}
++
++				stats->nr_failed_pages +=
++					nr_pages + nr_retry_pages;
++				/* nr_failed isn't updated for not used */
++				stats->nr_thp_failed += thp_retry;
++				rc_saved = rc;
++				if (list_empty(&unmap_folios)) {
++					goto out;
++				} else {
++					BUG_ON(1); // FIXME, not handled correctly
++				}
++				break;
++			case -EAGAIN:
++				pr_err("retry EAGIN\n");
++				retry++;
++				thp_retry += is_thp;
++				nr_retry_pages += nr_pages;
++				break;
++			case MIGRATEPAGE_SUCCESS:
++				stats->nr_succeeded += nr_pages;
++				stats->nr_thp_succeeded += is_thp;
++				break;
++			case MIGRATEPAGE_UNMAP:
++				list_move_tail(&folio->lru, &unmap_folios);
++				list_add_tail(&dst->lru, &dst_folios);
++				unmap_cnt++;
++				break;
++			default:
++				/*
++				 * Permanent failure (-EBUSY, etc.):
++				 * unlike -EAGAIN case, the failed folio is
++				 * removed from migration folio list and not
++				 * retried in the next outer loop.
++				 */
++				pr_err("nr_failed, switch: %d\n", rc);
++				nr_failed++;
++				stats->nr_thp_failed += is_thp;
++				stats->nr_failed_pages += nr_pages;
++				break;
++			}
++
++			//pr_info("sliced migrate_pages slice unmap: unmap_cnt %d\n", unmap_cnt);
++
++			if ((unmap_cnt % sliced_size == 0 && unmap_cnt > 0) ||
++			    (list_is_last(&folio->lru, from))) {
++				/* Flush TLBs for all unmapped folios */
++				phase_start_ns = ktime_get_ns();
++				try_to_unmap_flush();
++				elapsed_ns = ktime_get_ns() - phase_start_ns;
++				cxl_account_stat(offload_unmap_flush_accu, offload_unmap_flush_cnt,
++						 phase_start_ns, 1);
++				migrate_profile_record(copy_mode, reason, MP_TLB_FLUSH,
++						       elapsed_ns, 1);
++
++				// issue copy for those that could be copied directly
++				//	and collect skipped folios
++				//		the unmap/dst folios list are consumed here
++				issued_cnt += sliced_copy_issue(
++					&unmap_folios, &dst_folios,
++					&src_done_folios, &dst_done_folios,
++					&src_skipped_folios,
++					&dst_skipped_folios, copy);
++				//pr_info("slice issue / unmap_cnt %d / %d \n", issued_cnt, unmap_cnt);
++
++				// at iteration i + 1
++				// 	check copy done for i, and do remap for i
++				{
++
++					//	the move functions in the remap consumes
++					// 		the done/skipped folio lists
++					remap_cnt += sliced_remap(
++						stats, &nr_failed,
++						&src_done_folios,
++						&dst_done_folios,
++						&src_skipped_folios,
++						&dst_skipped_folios, copy, copy_mode,
++						put_new_folio, private, mode,
++						reason, ret_folios);
++
++					//pr_info("remap_cnt / unmap_cnt %d / %d\n", remap_cnt, unmap_cnt);
++				}
++			}
++		}
++		BUG_ON(nr_failed > 0 || retry > 0);
++		nr_failed += retry;
++		stats->nr_thp_failed += thp_retry;
++		stats->nr_failed_pages += nr_retry_pages;
++	}
++
++	// serialize the remaining unmap/copy/remap
++	if (unmap_cnt > remap_cnt) {
++		// if there's unmap pages that were not issued
++		if (unmap_cnt > issued_cnt) {
++			// issue remaining copies
++			phase_start_ns = ktime_get_ns();
++			try_to_unmap_flush();
++			elapsed_ns = ktime_get_ns() - phase_start_ns;
++			cxl_account_stat(offload_unmap_flush_accu, offload_unmap_flush_cnt,
++					 phase_start_ns, 1);
++			migrate_profile_record(copy_mode, reason, MP_TLB_FLUSH,
++					       elapsed_ns, 1);
++
++			// perhaps the copy here can be done by the CPU
++			issued_cnt += sliced_copy_issue(
++				&unmap_folios, &dst_folios, &src_done_folios,
++				&dst_done_folios, &src_skipped_folios,
++				&dst_skipped_folios, copy);
++			//pr_info("final issue / unmap_cnt %d / %d \n", issued_cnt, unmap_cnt);
++		}
++
++		remap_cnt += sliced_remap(stats, &nr_failed, &src_done_folios,
++					  &dst_done_folios, &src_skipped_folios,
++					  &dst_skipped_folios, copy, copy_mode,
++					  put_new_folio, private, mode, reason,
++					  ret_folios);
++		//pr_info("final check, remap_cnt / unmap_cnt %d / %d\n", remap_cnt, unmap_cnt);
++	}
++
++	BUG_ON(issued_cnt != remap_cnt || unmap_cnt != issued_cnt);
++
++	rc = rc_saved ?: nr_failed;
++
++	// out
++out:
++	phase_start_ns = ktime_get_ns();
++	/* Cleanup remaining folios */
++	dst = list_first_entry(&dst_folios, struct folio, lru);
++	dst2 = list_next_entry(dst, lru);
++	list_for_each_entry_safe(folio, folio2, &unmap_folios, lru) {
++		pr_info("clean up? %p \n", folio);
++		int old_page_state = 0;
++		struct anon_vma *anon_vma = NULL;
++
++		folio_start_ns = ktime_get_ns();
++		__migrate_folio_extract(dst, &old_page_state, &anon_vma);
++		migrate_folio_undo_src(folio, old_page_state & PAGE_WAS_MAPPED,
++				       anon_vma, true, ret_folios);
++		list_del(&dst->lru);
++		migrate_folio_undo_dst(dst, true, put_new_folio, private);
++		dst = dst2;
++		dst2 = list_next_entry(dst, lru);
++		cxl_account_stat(offload_move_clean_call_accu, offload_move_clean_call_cnt,
++				 folio_start_ns, 1);
++	}
++	elapsed_ns = ktime_get_ns() - phase_start_ns;
++	cxl_account_stat(offload_move_clean_loop_accu, offload_move_clean_loop_cnt,
++			 phase_start_ns, 1);
++	migrate_profile_record(copy_mode, reason, MP_CLEANUP,
++			       elapsed_ns, 1);
++
++	migrate_copy_release(copy);
++	migrate_profile_record(copy_mode, reason, MP_BATCH,
++			       ktime_get_ns() - batch_start_ns, 1);
++	return rc;
++}
++
+ //      with unmap optimization
+ static int migrate_pages_batch(struct list_head *from,
+ 			       new_folio_t get_new_folio,
+@@ -2708,6 +3001,15 @@ static int migrate_pages_batch(struct list_head *from,
+ 	bool unmap_accounted = false;
+ 	unsigned int copy_mode = READ_ONCE(offload_mode);
+ 	struct migrate_copy_batch *copy = NULL;
++	int ret;
++	if (copy_mode & OFFLOAD_SLICE_OPT && IS_OFFLOAD_REASON) {
++		ret = migrate_pages_slicing_without_unmap_opt(
++			from, get_new_folio, put_new_folio, private, mode,
++			reason, ret_folios, split_folios, stats, nr_pass,
++			copy_mode);
++		//pr_info("OFFLOAD_SLICE_OPT ret: %d\n", ret);
++		return ret;
++	}
+ 	int retry = 1;
+ 	int thp_retry = 1;
+ 	int nr_failed = 0;

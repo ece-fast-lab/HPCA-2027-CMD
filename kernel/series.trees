@@ -1,0 +1,11 @@
+134da0fca1d095637390afc7c758c8c6c8d3fab5  patches/0001-migration-infrastructure.patch
+0d1fdbe1e4c8f184b400fa95de0e673eceb0f68f  patches/0002-split-phase-unmap.patch
+3efa6841cd87e083eeec4e39991031420eb4546c  patches/0003-split-phase-remap-cpu.patch
+9edebae4986825cf1a0557ce74fa00e4aac87896  patches/0004-streaming-remap.patch
+f47d19f29588c8f7372f45d6ad8790340388ac74  patches/0005-legacy-slicing.patch
+494239515f9083a81b9fba9902956a0e60ac0765  patches/0006-type2-copy.patch
+b544305799075ffdbde8a6ae0204067a9495abda  patches/0007-intel-dsa-copy.patch
+fdfd66b36c84f9fde9b711f3d8bccee4db72d209  patches/0008-dsa-early-preparation.patch
+607efc2ac93dbc076eff8e3e6645a3ffc1cc9e0c  patches/0009-ucr-dsa-whole-batch.patch
+29d7d433990ab30c88ffc10f747b036678478b28  patches/0010-cxl-buffer-node.patch
+23f271f26759aa87648dace3c6d915a9e8b0c146  patches/0011-type2-ab.patch

@@ -1,0 +1,391 @@
+Subject: [PATCH 06/11] type2 copy
+
+Submit PFN pairs to the Type2 copy engine and check completion groups.
+
+diff --git a/drivers/m5/cxl_migrate.c b/drivers/m5/cxl_migrate.c
+index e15696d87e41bea6ce7c52277d019bc9a49df61e..3f5fadd1c2f760140aa68330bc4b101784ef20d6 100644
+--- a/drivers/m5/cxl_migrate.c
++++ b/drivers/m5/cxl_migrate.c
+@@ -65,6 +65,7 @@ static volatile uint64_t *pci_vaddr_ptr;
+ 
+ /* The FPGA exposes one global pair buffer and completion stream. */
+ static DEFINE_MUTEX(cxl_buffer_lock);
++static DEFINE_MUTEX(cxl_copy_lock);
+ static bool cxl_buffers_ready;
+ static bool cxl_engine_ready;
+ static int cxl_prepare_buffers(bool setup_engine);
+@@ -881,6 +882,346 @@ out:
+ 	mutex_unlock(&cxl_buffer_lock);
+ 	return ret;
+ }
++/**
++ * ****************************
++ * FPGA trigger / work -- new - hint based
++ * ****************************
++*/
++
++// user may only call this function after checking the previous batch
++//		has been completed
++uint64_t fpga_copy_enqueue(struct folio *dst, struct folio *src)
++{
++	struct page *page;
++	uint64_t src_pa;
++	uint64_t dst_pa;
++
++	page = folio_page(src, 0);
++	src_pa = (uint64_t)page_to_phys(page);
++	page = folio_page(dst, 0);
++	dst_pa = (uint64_t)page_to_phys(page);
++
++	hppb_pair_buf_vaddr[offload_pending_async * 2] =
++		(uint32_t)((src_pa >> 12) & (0xFFFFFFFF));
++	hppb_pair_buf_vaddr[(offload_pending_async * 2) + 1] =
++		(uint32_t)((dst_pa >> 12) & (0xFFFFFFFF));
++
++	offload_pending_async += 1;
++	BUG_ON(offload_pending_async > 512);
++	return 0;
++}
++
++void print_pair_at_index(int idx)
++{
++	pr_info("pair: %d src: 0x%lx, dst: 0x%lx\n", idx,
++		hppb_pair_buf_vaddr[idx * 2],
++		hppb_pair_buf_vaddr[(idx * 2) + 1]);
++}
++
++void swap_last_n(void)
++{
++	int prev_idx = 0;
++	while (offload_pending_async % FPGA_MAX_COPY_GRANU < 4) {
++		prev_idx = offload_pending_async - 4;
++		// move to last element
++		hppb_pair_buf_vaddr[offload_pending_async * 2] =
++			hppb_pair_buf_vaddr[prev_idx * 2];
++		hppb_pair_buf_vaddr[(offload_pending_async * 2) + 1] =
++			hppb_pair_buf_vaddr[(prev_idx * 2) + 1];
++
++		// clear last element in the previous batch
++		hppb_pair_buf_vaddr[prev_idx * 2] = 0;
++		hppb_pair_buf_vaddr[(prev_idx * 2) + 1] = 0;
++
++		// make set_remain_pairs aware of this
++		offload_pending_async++;
++		//pr_info("swap last, offload_pending_async: %d\n", offload_pending_async);
++	}
++}
++
++// TODO, optimize this to only set the remaning batch
++void set_remain_pairs(void)
++{
++	int last_batch_len = offload_pending_async % FPGA_MAX_COPY_GRANU;
++	if (last_batch_len > 0 && last_batch_len < 4) {
++		BUG_ON(offload_pending_async == 1);
++		swap_last_n();
++	}
++	for (int i = offload_pending_async; i < FPGA_MAX_COPY_CNT; i++) {
++		hppb_pair_buf_vaddr[i * 2] = 0;
++		hppb_pair_buf_vaddr[(i * 2) + 1] = 0;
++	}
++}
++
++uint64_t fpga_copy_issue(int cnt)
++{
++	u64 step_start_ns;
++
++	if (cnt != offload_pending_async) {
++		pr_info("cnt: %d, pending: %d\n", cnt, offload_pending_async);
++		BUG_ON(1);
++	}
++	step_start_ns = ktime_get_ns();
++	set_remain_pairs();
++	batch_size = ((offload_pending_async - 1) / FPGA_MAX_COPY_GRANU) + 1;
++	total_cp_issued = mig_hint_buf[0];
++
++	//pr_info("fpga copy issue: total cp batch: %d, \ curr page count: %d, curr batch size: %d\n", total_cp_issued, offload_pending_async, batch_size);
++
++	total_cp_issued += batch_size;
++	/* Publish all PFN pairs before notifying the CXL copy engine. */
++	wmb();
++	WRITE_ONCE(mig_hint_buf[0], total_cp_issued); // in batch size
++	cxl_account_stat(offload_issue_accu, offload_issue_cnt,
++			 step_start_ns, 1);
++	return 0;
++}
++
++// this is a blocking function that only returns when the page is issued
++uint64_t fpga_copy_check_pending(int prev_copy_cnt, int page_cnt)
++{
++	u64 step_start_ns;
++	int expected_done_cnt =
++		prev_copy_cnt +
++		(page_cnt + FPGA_MAX_COPY_GRANU - 1) / FPGA_MAX_COPY_GRANU;
++	int spin_cnt = 0;
++
++	if (last_cp_received >= expected_done_cnt) {
++		return 0;
++	}
++
++	step_start_ns = ktime_get_ns();
++	if (offload_mode & OFFLOAD_COPY_BATCH_FPGA_CSR) {
++		while (pci_vaddr_ptr[CSR_DONE_CNT] < expected_done_cnt) {
++			spin_cnt++;
++			if (spin_cnt > SPIN_CHECK_LIMIT) {
++				goto bug_out;
++			}
++		}
++		last_cp_received = pci_vaddr_ptr[CSR_DONE_CNT];
++	} else {
++		while (mig_done_vaddr_vlt[0] < expected_done_cnt) {
++			spin_cnt++;
++			if (spin_cnt > SPIN_CHECK_LIMIT) {
++				goto bug_out;
++			}
++		}
++	}
++	cxl_account_stat(offload_postwork_check_done_accu,
++			 offload_postwork_check_done_cnt, step_start_ns, 1);
++	cxl_add_counting(offload_postwork_check_spin_cnt, spin_cnt);
++	return 0;
++
++bug_out:
++	pr_err("previously issued: %d batch\n", batch_size);
++	for (int i = 0; i < FPGA_MAX_COPY_CNT; i++) {
++		pr_info("%d, src: %lx, dst: %lx\n", i,
++			hppb_pair_buf_vaddr[i * 2],
++			hppb_pair_buf_vaddr[(i * 2) + 1]);
++	}
++	pr_err("failed to get correct done count: (%u or %u) vs. %u, async: %u. Prev: %d, Total: %d\n",
++	       mig_done_vaddr_vlt[0], pci_vaddr_ptr[CSR_DONE_CNT],
++	       expected_done_cnt, offload_pending_async, prev_copy_cnt,
++	       total_cp_issued);
++	offload_pending_async = 0;
++	BUG_ON(1);
++	return 0;
++}
++
++// this is a blocking function that only returns when the page is issued
++uint64_t fpga_copy_check(void)
++{
++	u64 step_start_ns;
++	int spin_cnt = 0;
++
++	step_start_ns = ktime_get_ns();
++	if (offload_mode & OFFLOAD_COPY_BATCH_FPGA_CSR) {
++		while (pci_vaddr_ptr[CSR_DONE_CNT] != total_cp_issued) {
++			spin_cnt++;
++			if (spin_cnt > SPIN_CHECK_LIMIT) {
++				goto bug_out;
++			}
++		}
++	} else {
++		while (mig_done_vaddr_vlt[0] != total_cp_issued) {
++			spin_cnt++;
++			if (spin_cnt > SPIN_CHECK_LIMIT) {
++				goto bug_out;
++			}
++		}
++	}
++	offload_pending_async = 0;
++	cxl_account_stat(offload_postwork_check_done_accu,
++			 offload_postwork_check_done_cnt, step_start_ns, 1);
++	cxl_add_counting(offload_postwork_check_spin_cnt, spin_cnt);
++	return 0;
++
++bug_out:
++	pr_err("previously issued: %d batch\n", batch_size);
++	for (int i = 0; i < FPGA_MAX_COPY_CNT; i++) {
++		pr_info("%d, src: %lx, dst: %lx\n", i,
++			hppb_pair_buf_vaddr[i * 2],
++			hppb_pair_buf_vaddr[(i * 2) + 1]);
++	}
++	pr_err("failed to get correct done count: (%u or %u) vs. %u, async: %u, Mem\n",
++	       mig_done_vaddr_vlt[0], pci_vaddr_ptr[CSR_DONE_CNT],
++	       total_cp_issued, offload_pending_async);
++	offload_pending_async = 0;
++	BUG_ON(1);
++	return 0;
++}
++
++uint64_t fpga_copy_reset_cnt(void)
++{
++	if (offload_mode & OFFLOAD_COPY_BATCH_FPGA_CSR) {
++		total_cp_issued = pci_vaddr_ptr[CSR_DONE_CNT];
++	} else {
++		total_cp_issued = mig_hint_buf[0];
++		BUG_ON(mig_done_vaddr_vlt[0] != total_cp_issued);
++	}
++	total_cp_issued = mig_hint_buf[0];
++	last_cp_received = total_cp_issued;
++	offload_pending_async = 0;
++
++	//pr_info("fpga copy reset cnt: total cp batch: %d, curr page count: %d\n", total_cp_issued, offload_pending_async);
++	return (uint64_t)total_cp_issued;
++}
++
++struct cxl_copy_request {
++	u32 base;
++	u32 end;
++	u32 completed;
++	unsigned int tail_start;
++	bool csr;
++	bool submitted;
++};
++
++static u32 cxl_copy_completed(const struct cxl_copy_request *request)
++{
++	if (request->csr)
++		return readq((void __iomem *)&pci_vaddr_ptr[CSR_DONE_CNT]);
++	return READ_ONCE(mig_done_vaddr_vlt[0]);
++}
++
++static void cxl_copy_wait_count(struct cxl_copy_request *request, u32 target)
++{
++	unsigned int spins = 0;
++
++	while ((s32)(request->completed - target) < 0) {
++		request->completed = cxl_copy_completed(request);
++		cpu_relax();
++		if (++spins == SPIN_CHECK_LIMIT) {
++			/* No reset/quiesce protocol exists: keep the pages owned. */
++			pr_warn_ratelimited("CXL migration waiting for completion %u\n",
++					    target);
++			cond_resched();
++			spins = 0;
++		}
++	}
++	/* Completed page data must be visible before migration restores PTEs. */
++	dma_rmb();
++}
++
++static int cxl_copy_prepare(struct migrate_copy_batch *batch)
++{
++	struct cxl_copy_request *request;
++	unsigned int i, tail;
++
++	if (!smp_load_acquire(&cxl_engine_ready))
++		return -ENODEV;
++	if (batch->nr < 4) {
++		cxl_do_counting(offload_issue_too_small_cnt);
++		return -EAGAIN;
++	}
++	if (batch->nr > FPGA_MAX_COPY_CNT)
++		return -E2BIG;
++	for (i = 0; i < batch->nr; i++) {
++		if (folio_nr_pages(batch->pairs[i].src) != 1 ||
++		    folio_nr_pages(batch->pairs[i].dst) != 1 ||
++		    folio_pfn(batch->pairs[i].src) > U32_MAX ||
++		    folio_pfn(batch->pairs[i].dst) > U32_MAX)
++			return -EOPNOTSUPP;
++	}
++	request = kzalloc(sizeof(*request), GFP_NOWAIT);
++	if (!request)
++		return -ENOMEM;
++	if (!mutex_trylock(&cxl_copy_lock)) {
++		kfree(request);
++		return -EBUSY;
++	}
++	request->csr = batch->mode & OFFLOAD_COPY_BATCH_FPGA_CSR;
++	request->base = READ_ONCE(mig_hint_buf[0]);
++	request->completed = cxl_copy_completed(request);
++	if (request->completed != request->base) {
++		mutex_unlock(&cxl_copy_lock);
++		kfree(request);
++		return -EBUSY;
++	}
++	request->end = request->base;
++	request->tail_start = batch->nr;
++	tail = batch->nr % FPGA_MAX_COPY_GRANU;
++	if (tail && tail < 4) {
++		/* swap_last_n() moves these original pairs into the final group. */
++		request->tail_start = batch->nr - 4;
++	}
++	total_cp_issued = request->base;
++	last_cp_received = request->base;
++	offload_pending_async = 0;
++	batch->private = request;
++	return 0;
++}
++
++static void cxl_copy_submit(struct migrate_copy_batch *batch)
++{
++	struct cxl_copy_request *request = batch->private;
++	unsigned int i;
++
++	for (i = 0; i < batch->nr; i++)
++		fpga_copy_enqueue(batch->pairs[i].dst, batch->pairs[i].src);
++	fpga_copy_issue(batch->nr);
++	request->end = total_cp_issued;
++	request->submitted = true;
++}
++
++static int cxl_copy_wait(struct migrate_copy_batch *batch, unsigned int index)
++{
++	struct cxl_copy_request *request = batch->private;
++	u32 group;
++
++	if (index >= request->tail_start)
++		group = DIV_ROUND_UP(batch->nr, FPGA_MAX_COPY_GRANU);
++	else
++		group = index / FPGA_MAX_COPY_GRANU + 1;
++	cxl_copy_wait_count(request, request->base + group);
++	return 0;
++}
++
++static void cxl_copy_release(struct migrate_copy_batch *batch)
++{
++	struct cxl_copy_request *request = batch->private;
++
++	if (request->submitted)
++		cxl_copy_wait_count(request, request->end);
++	offload_pending_async = 0;
++	batch->private = NULL;
++	kfree(request);
++	mutex_unlock(&cxl_copy_lock);
++}
++
++static const struct migrate_copy_ops cxl_copy_ops = {
++	.mask = OFFLOAD_COPY_FPGA_MASK,
++	.prepare = cxl_copy_prepare,
++	.submit = cxl_copy_submit,
++	.wait = cxl_copy_wait,
++	.release = cxl_copy_release,
++};
++
++/**
++ * ****************************
++ * FPGA trigger / work -- old
++ * ****************************
++*/
++
+ //
+ // Module Manager
+ //
+@@ -888,6 +1229,11 @@ out:
+ int init_module_migrater(void)
+ {
+ 	struct proc_dir_entry *file_ptr = NULL;
++	int ret;
++
++	ret = migrate_copy_register(&cxl_copy_ops);
++	if (ret)
++		return ret;
+ 	pending_block_cnt = 0;
+ 
+ 	offload_print_level = 0;
+@@ -996,12 +1342,15 @@ void cleanup_module_migrater(void)
+ 	remove_proc_entry("tpm_stat", NULL);
+ 	remove_proc_entry("hint_buf", NULL);
+ 	remove_proc_entry("mig_done_buf", NULL);
++	migrate_copy_unregister(&cxl_copy_ops);
++	mutex_lock(&cxl_copy_lock);
+ 	mutex_lock(&cxl_buffer_lock);
+ 	cxl_free_buffers();
+ 	clean_device_va((void *)pci_vaddr_ptr);
+ 	pci_vaddr_ptr = NULL;
+ 	cxl_engine_ready = false;
+ 	mutex_unlock(&cxl_buffer_lock);
++	mutex_unlock(&cxl_copy_lock);
+ }
+ 
+ late_initcall(init_module_migrater) module_exit(cleanup_module_migrater)

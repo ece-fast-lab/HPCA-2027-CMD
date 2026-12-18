@@ -1,0 +1,590 @@
+Subject: [PATCH 11/11] type2 ab
+
+Add deferred source release and reduced profiling overhead for mode 82.
+
+diff --git a/Documentation/ABI/testing/procfs-type2_migrate_opts b/Documentation/ABI/testing/procfs-type2_migrate_opts
+new file mode 100644
+index 0000000000000000000000000000000000000000..6340ea3ff2e825bcc20610c0d06e5e2b1b27d65d
+--- /dev/null
++++ b/Documentation/ABI/testing/procfs-type2_migrate_opts
+@@ -0,0 +1,35 @@
++What:		/proc/type2_migrate_opts
++Date:		December 2026
++Description:
++		Root-writable decimal mask for M5 and DAMON Type2 mode 82.
++		The kernel samples the mask once per outer batch. Change it
++		between runs with the migration producer stopped. Other modes,
++		including the debug copy modes, ignore it.
++
++		0 (default) retains the existing timing and source release.
++
++		1 defers the final source reference drop for successful
++		anonymous base-page copies from CPU-less memory to a CPU node.
++		The kernel restores each mapping, unlocks and accounts for the
++		source as usual. It releases these references in folio batches
++		after remap and before returning from the outer batch. Their
++		cost moves from remap to cleanup within the batch total.
++		CPU fallback batches keep immediate release.
++
++		2 skips fine-grained legacy timestamps in split preparation,
++		fast unmap and offloaded remap. The backend stage timers and
++		copy counters remain enabled. Per-folio stage totals merge at
++		batch completion. Missing legacy samples do not represent zero
++		latency. The deferred release timer still counts drained pages.
++
++		3 enables both changes. Values outside 0 through 3 are invalid.
++		The outer batch size and FPGA completion protocol are unchanged.
++
++What:		/proc/type2_migrate_stats
++Date:		December 2026
++Description:
++		Read-only, cumulative since boot. Subtract the idle snapshots
++		before and after each run. deferred_pages counts source references
++		released by the deferred drain. light_batches counts mode-82
++		copy contexts released with the lighter profiling option.
++		The regular migration timing reset does not reset these counters.
+diff --git a/include/linux/migrate_copy.h b/include/linux/migrate_copy.h
+index 80ead1582242ba2bd32be48709d480532699cacf..9d67046aefc7463d25b484d1ab8a9c45eea92e6c 100644
+--- a/include/linux/migrate_copy.h
++++ b/include/linux/migrate_copy.h
+@@ -17,6 +17,10 @@ struct migrate_copy_ops;
+ #define MIGRATE_COPY_BACKEND_MASK \
+ 	(MIGRATE_COPY_CXL_MEM | MIGRATE_COPY_CXL_CSR | MIGRATE_COPY_DSA)
+ 
++/* /proc/type2_migrate_opts is independent of the copy backend selector. */
++#define TYPE2_DEFER_PUT       (1U << 0)
++#define TYPE2_LIGHT_PROFILE   (1U << 1)
++
+ struct migrate_copy_pair {
+ 	struct folio *src;
+ 	struct folio *dst;
+@@ -34,6 +38,9 @@ struct migrate_copy_batch {
+ 	bool early_attempted;
+ 	/* Require one device completion group for all accepted pairs. */
+ 	bool single_chunk;
++	/* Snapshot once per mode-82 outer batch. Survives provider release. */
++	u8 type2_opts;
++	struct list_head deferred_src;
+ 	struct migrate_profile profile;
+ 	struct migrate_copy_pair pairs[MIGRATE_COPY_MAX_PAIRS];
+ };
+@@ -90,5 +97,6 @@ int migrate_copy_wait(struct migrate_copy_batch *batch, unsigned int index);
+ void migrate_copy_complete(struct migrate_copy_batch *batch);
+ void migrate_copy_finish(struct migrate_copy_batch *batch);
+ void migrate_copy_release(struct migrate_copy_batch *batch);
++void type2_record_deferred(unsigned int nr);
+ 
+ #endif /* _LINUX_MIGRATE_COPY_H */
+diff --git a/mm/migrate.c b/mm/migrate.c
+index f7c3035801078ebc166f50c68a02131910ce6fd3..9bc8f9c632c7ec97b9a5fff9204e9f39faa53a5d 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -22,6 +22,7 @@
+ #include <linux/swap.h>
+ #include <linux/swapops.h>
+ #include <linux/pagemap.h>
++#include <linux/pagevec.h>
+ #include <linux/buffer_head.h>
+ #include <linux/mm_inline.h>
+ #include <linux/nsproxy.h>
+@@ -1190,8 +1191,7 @@ static void migrate_folio_undo_dst(struct folio *dst, bool locked,
+ 		folio_put(dst);
+ }
+ 
+-/* Cleanup src folio upon migration success */
+-static void migrate_folio_done(struct folio *src, enum migrate_reason reason)
++static void migrate_folio_unaccount(struct folio *src)
+ {
+ 	/*
+ 	 * Compaction can migrate also non-LRU pages which are
+@@ -1202,18 +1202,77 @@ static void migrate_folio_done(struct folio *src, enum migrate_reason reason)
+ 		mod_node_page_state(folio_pgdat(src),
+ 				    NR_ISOLATED_ANON + folio_is_file_lru(src),
+ 				    -folio_nr_pages(src));
++}
+ 
++static void migrate_folio_done(struct folio *src, enum migrate_reason reason)
++{
++	migrate_folio_unaccount(src);
+ 	if (reason != MR_MEMORY_FAILURE)
+ 		/* We release the page in page_handle_poison. */
+ 		folio_put(src);
+ }
+ 
++/*
++ * Successful sources retain their isolation reference until this drain.
++ * No allocation or extra reference is needed in the remap loop. Keep these
++ * puts inside MP_CLEANUP and the enclosing MP_BATCH interval.
++ */
++static void type2_put_sources(struct migrate_copy_batch *copy)
++{
++	struct folio_batch batch;
++	struct folio *src, *next;
++	unsigned int nr = 0;
++	u64 start;
++
++	if (!copy || !(copy->type2_opts & TYPE2_DEFER_PUT) ||
++	    list_empty(&copy->deferred_src))
++		return;
++
++	start = ktime_get_ns();
++	folio_batch_init(&batch);
++	list_for_each_entry_safe(src, next, &copy->deferred_src, lru) {
++		list_del(&src->lru);
++		nr++;
++		if (!folio_batch_add(&batch, src))
++			folios_put(&batch);
++	}
++	if (folio_batch_count(&batch))
++		folios_put(&batch);
++	cxl_account_stat(offload_migrate_folio_done_accu,
++			 offload_migrate_folio_done_cnt, start, nr);
++	type2_record_deferred(nr);
++}
++
++static inline bool type2_light_profile(const struct migrate_copy_batch *copy)
++{
++	return copy && (copy->type2_opts & TYPE2_LIGHT_PROFILE);
++}
++
++/* Provider and per-folio samples share the merge in migrate_copy_finish(). */
++static inline void migrate_folio_profile(struct migrate_copy_batch *copy,
++					unsigned int mode, int reason,
++					enum migrate_profile_stage stage,
++					u64 elapsed)
++{
++	if (type2_light_profile(copy))
++		migrate_profile_add(&copy->profile, stage, elapsed, 1);
++	else
++		migrate_profile_record(mode, reason, stage, elapsed, 1);
++}
++
++/* Skip both clock reads and the locked legacy update in light mode. */
++#define migrate_step_end(name, start)					\
++	do {								\
++		if (start)						\
++			cxl_account_stat(name##_accu, name##_cnt, start, 1); \
++	} while (0)
++
+ static int migrate_folio_unmap_prep(new_folio_t get_new_folio,
+ 				    free_folio_t put_new_folio,
+ 				    unsigned long private, struct folio *src,
+ 				    struct folio **dstp, enum migrate_mode mode,
+ 				    enum migrate_reason reason,
+-				    struct list_head *ret)
++				    struct list_head *ret, bool light)
+ {
+ 	u64 step_start_ns;
+ 	// handle all the checkings
+@@ -1236,10 +1295,9 @@ static int migrate_folio_unmap_prep(new_folio_t get_new_folio,
+ 		return MIGRATEPAGE_SUCCESS;
+ 	}
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	dst = get_new_folio(src, private); // XXX, needs undo
+-	cxl_account_stat(offload_new_folio_accu, offload_new_folio_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_new_folio, step_start_ns);
+ 
+ 	if (!dst)
+ 		return -ENOMEM;
+@@ -1247,10 +1305,9 @@ static int migrate_folio_unmap_prep(new_folio_t get_new_folio,
+ 
+ 	dst->private = NULL;
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	check_ret = folio_trylock(src); // XXX, needs undo
+-	cxl_account_stat(offload_trylock_src_accu, offload_trylock_src_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_trylock_src, step_start_ns);
+ 
+ 	if (!check_ret) {
+ 		if (ASYNC_OPT_MODES)
+@@ -1264,18 +1321,16 @@ static int migrate_folio_unmap_prep(new_folio_t get_new_folio,
+ 	}
+ 	locked = true;
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	check_ret = folio_test_mlocked(src); // TODO, fast, move out?
+-	cxl_account_stat(offload_test_mlock_src_accu, offload_test_mlock_src_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_test_mlock_src, step_start_ns);
+ 
+ 	if (check_ret)
+ 		old_page_state |= PAGE_WAS_MLOCKED;
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	check_ret = folio_test_writeback(src); // TODO, fast, move out?
+-	cxl_account_stat(offload_test_wb_src_accu, offload_test_wb_src_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_test_wb_src, step_start_ns);
+ 
+ 	if (check_ret) {
+ 		switch (mode) {
+@@ -1293,11 +1348,10 @@ static int migrate_folio_unmap_prep(new_folio_t get_new_folio,
+ 	dst_locked = true;
+ 
+ 	if (unlikely(!is_lru)) {
+-		step_start_ns = ktime_get_ns();
++		step_start_ns = light ? 0 : ktime_get_ns();
+ 		__migrate_folio_record(dst, old_page_state,
+ 				       anon_vma); // TODO, fast, move out?
+-		cxl_account_stat(offload_new_record_accu, offload_new_record_cnt,
+-				 step_start_ns, 1);
++		migrate_step_end(offload_new_record, step_start_ns);
+ 		return MIGRATEPAGE_UNMAP;
+ 	}
+ 	if (!src->mapping) {
+@@ -1333,6 +1387,7 @@ static int migrate_folio_unmap_fast(free_folio_t put_new_folio,
+ 				    struct list_head *ret,
+ 				    struct migrate_copy_batch *copy)
+ {
++	bool light = type2_light_profile(copy);
+ 	u64 step_start_ns;
+ 	struct anon_vma *anon_vma = NULL;
+ 	int old_page_state = 0;
+@@ -1342,39 +1397,35 @@ static int migrate_folio_unmap_fast(free_folio_t put_new_folio,
+ 	bool dst_locked = true;
+ 	bool locked = true;
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	check_ret = folio_test_mlocked(src); // TODO, fast, move out?
+-	cxl_account_stat(offload_test_mlock_src_accu, offload_test_mlock_src_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_test_mlock_src, step_start_ns);
+ 
+ 	if (check_ret)
+ 		old_page_state |= PAGE_WAS_MLOCKED;
+ 
+ 	if (folio_test_anon(src) && !folio_test_ksm(src)) {
+-		step_start_ns = ktime_get_ns();
++		step_start_ns = light ? 0 : ktime_get_ns();
+ 		anon_vma = folio_get_anon_vma(src); // XXX, needs undo
+-		cxl_account_stat(offload_get_src_vma_accu, offload_get_src_vma_cnt,
+-				 step_start_ns, 1);
++		migrate_step_end(offload_get_src_vma, step_start_ns);
+ 	}
+ 
+ 	// handle all try_to_migrate and undo
+ 	if (folio_mapped(src)) {
+-		step_start_ns = ktime_get_ns();
++		step_start_ns = light ? 0 : ktime_get_ns();
+ 		/* Establish migration ptes */
+ 		VM_BUG_ON_FOLIO(folio_test_anon(src) && !folio_test_ksm(src) &&
+ 					!anon_vma,
+ 				src);
+ 		try_to_migrate(src, ASYNC_OPT_MODES ? TTU_BATCH_FLUSH : 0);
+ 		old_page_state |= PAGE_WAS_MAPPED;
+-		cxl_account_stat(offload_try_mig_accu, offload_try_mig_cnt,
+-				 step_start_ns, 1);
++		migrate_step_end(offload_try_mig, step_start_ns);
+ 	}
+ 
+ 	if (!folio_mapped(src)) {
+-		step_start_ns = ktime_get_ns();
++		step_start_ns = light ? 0 : ktime_get_ns();
+ 		__migrate_folio_record(dst, old_page_state, anon_vma);
+-		cxl_account_stat(offload_new_record_accu, offload_new_record_cnt,
+-				 step_start_ns, 1);
++		migrate_step_end(offload_new_record, step_start_ns);
+ 		return 0;
+ 	}
+ 
+@@ -1583,8 +1634,11 @@ static int migrate_folio_move_skip_copy(free_folio_t put_new_folio,
+ 					struct folio *src, struct folio *dst,
+ 					enum migrate_mode mode,
+ 					enum migrate_reason reason,
+-					struct list_head *ret)
++					struct list_head *ret,
++					struct migrate_copy_batch *copy)
+ {
++	bool light = type2_light_profile(copy);
++	bool defer_put;
+ 	u64 step_start_ns;
+ 	int rc;
+ 	int old_page_state = 0;
+@@ -1594,14 +1648,19 @@ static int migrate_folio_move_skip_copy(free_folio_t put_new_folio,
+ 	__migrate_folio_extract(dst, &old_page_state, &anon_vma);
+ 	list_del(&dst->lru);
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	rc = move_to_new_folio_skip_copy(dst, src, mode);
+-	cxl_account_stat(offload_move_copy_accu, offload_move_copy_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_move_copy, step_start_ns);
+ 
+ 	if (rc)
+ 		goto out;
+ 
++	/* Only successful Type2 base-page promotions from CPU-less memory. */
++	defer_put = (copy->type2_opts & TYPE2_DEFER_PUT) && copy->ops &&
++		    is_lru && folio_test_anon(src) && !folio_test_large(src) &&
++		    !node_state(folio_nid(src), N_CPU) &&
++		    node_state(folio_nid(dst), N_CPU);
++
+ 	if (unlikely(!is_lru))
+ 		goto out_unlock_both;
+ 
+@@ -1614,30 +1673,26 @@ static int migrate_folio_move_skip_copy(free_folio_t put_new_folio,
+ 	 * unsuccessful, and other cases when a page has been temporarily
+ 	 * isolated from the unevictable LRU: but this case is the easiest.
+ 	 */
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	folio_add_lru(dst);
+-	cxl_account_stat(offload_add_dst_lru_accu, offload_add_dst_lru_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_add_dst_lru, step_start_ns);
+ 
+ 	if (old_page_state & PAGE_WAS_MLOCKED) {
+-		step_start_ns = ktime_get_ns();
++		step_start_ns = light ? 0 : ktime_get_ns();
+ 		lru_add_drain();
+-		cxl_account_stat(offload_lru_add_drain_accu, offload_lru_add_drain_cnt,
+-				 step_start_ns, 1);
++		migrate_step_end(offload_lru_add_drain, step_start_ns);
+ 	}
+ 
+ 	if (old_page_state & PAGE_WAS_MAPPED) {
+-		step_start_ns = ktime_get_ns();
++		step_start_ns = light ? 0 : ktime_get_ns();
+ 		remove_migration_ptes(src, dst, false);
+-		cxl_account_stat(offload_move_remove_pte_accu, offload_move_remove_pte_cnt,
+-				 step_start_ns, 1);
++		migrate_step_end(offload_move_remove_pte, step_start_ns);
+ 	}
+ 
+ out_unlock_both:
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	folio_unlock(dst);
+-	cxl_account_stat(offload_move_unlock_dst_accu, offload_move_unlock_dst_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_move_unlock_dst, step_start_ns);
+ 	set_page_owner_migrate_reason(&dst->page, reason);
+ 	/*
+ 	 * If migration is successful, decrease refcount of dst,
+@@ -1646,24 +1701,27 @@ out_unlock_both:
+ 	 */
+ 	folio_put(dst);
+ 
+-	/*
+-	 * A folio that has been migrated has all references removed
+-	 * and will be freed.
+-	 */
+-	list_del(&src->lru);
++	/* Detach the pair before waking waiters. Keep the isolation ref. */
++	if (defer_put)
++		list_move_tail(&src->lru, &copy->deferred_src);
++	else
++		list_del(&src->lru);
+ 	/* Drop an anon_vma reference if we took one */
+ 	if (anon_vma)
+ 		put_anon_vma(anon_vma);
+ 
+-	step_start_ns = ktime_get_ns();
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	folio_unlock(src);
+-	cxl_account_stat(offload_move_unlock_src_accu, offload_move_unlock_src_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_move_unlock_src, step_start_ns);
+ 
+-	step_start_ns = ktime_get_ns();
++	if (defer_put) {
++		migrate_folio_unaccount(src);
++		return rc;
++	}
++
++	step_start_ns = light ? 0 : ktime_get_ns();
+ 	migrate_folio_done(src, reason);
+-	cxl_account_stat(offload_migrate_folio_done_accu, offload_migrate_folio_done_cnt,
+-			 step_start_ns, 1);
++	migrate_step_end(offload_migrate_folio_done, step_start_ns);
+ 
+ 	return rc;
+ out:
+@@ -1673,6 +1731,9 @@ out:
+ 
+ 	return rc;
+ }
++
++#undef migrate_step_end
++
+ /* Migrate the folio to the newly allocated folio in dst. */
+ static int __migrate_folio_move(free_folio_t put_new_folio, unsigned long private,
+ 				struct folio *src, struct folio *dst,
+@@ -2664,9 +2725,9 @@ static int sliced_remap(struct migrate_pages_stats *stats, int *nr_failed,
+ 			folio_start_ns = ktime_get_ns();
+ 			rc = migrate_folio_move_skip_copy(put_new_folio, private,
+ 							  src, dst, mode, reason,
+-							  ret_folios);
+-			migrate_profile_record(copy_mode, reason, MP_REMAP,
+-					       ktime_get_ns() - folio_start_ns, 1);
++							  ret_folios, copy);
++			migrate_folio_profile(copy, copy_mode, reason, MP_REMAP,
++					      ktime_get_ns() - folio_start_ns);
+ 		}
+ 		if (!rc) {
+ 			stats->nr_succeeded += nr_pages;
+@@ -3102,7 +3163,8 @@ static int migrate_pages_batch(struct list_head *from,
+ 			if (copy_mode & OFFLOAD_UNMAP_OPT) {
+ 				rc = migrate_folio_unmap_prep(
+ 					get_new_folio, put_new_folio, private,
+-					folio, &dst, mode, reason, ret_folios);
++					folio, &dst, mode, reason, ret_folios,
++					type2_light_profile(copy));
+ 			} else {
+ 				rc = migrate_folio_unmap(get_new_folio,
+ 							 put_new_folio, private,
+@@ -3110,10 +3172,11 @@ static int migrate_pages_batch(struct list_head *from,
+ 							 reason, ret_folios);
+ 			}
+ 			elapsed_ns = ktime_get_ns() - folio_start_ns;
+-			cxl_account_stat(offload_unmap_call_accu, offload_unmap_call_cnt,
+-					 folio_start_ns, 1);
+-			migrate_profile_record(copy_mode, reason, MP_UNMAP_PREP,
+-					       elapsed_ns, 1);
++			if (!type2_light_profile(copy))
++				cxl_account_stat(offload_unmap_call_accu,
++						 offload_unmap_call_cnt, folio_start_ns, 1);
++			migrate_folio_profile(copy, copy_mode, reason, MP_UNMAP_PREP,
++					      elapsed_ns);
+ 			/*
+ 			 * The rules are:
+ 			 *	Success: folio will be freed
+@@ -3235,8 +3298,8 @@ finalize_unmap:
+ 							      private, folio,
+ 							      dst, mode, reason,
+ 							      NULL, copy);
+-				migrate_profile_record(copy_mode, reason, MP_UNMAP,
+-						       ktime_get_ns() - folio_start_ns, 1);
++				migrate_folio_profile(copy, copy_mode, reason, MP_UNMAP,
++						      ktime_get_ns() - folio_start_ns);
+ 
+ 				if (rc == MIGRATEPAGE_SUCCESS) {
+ 					list_add_tail(&folio->lru,
+@@ -3365,6 +3428,7 @@ out:
+ 		cxl_account_stat(offload_unmap_loop_accu, offload_unmap_loop_cnt,
+ 				 unmap_start_ns, 1);
+ 	phase_start_ns = ktime_get_ns();
++	type2_put_sources(copy);
+ 	/* Cleanup remaining folios */
+ 	if (!list_empty(&prep_unmap_folios)) {
+ 		BUG_ON(list_empty(&prep_dst_folios));
+diff --git a/mm/migrate_copy.c b/mm/migrate_copy.c
+index edeba7cad92bbcc6874e65ae0bf1227722ee9b4f..57a1f1f8a5acfc99191f2a252be3204065d803ad 100644
+--- a/mm/migrate_copy.c
++++ b/mm/migrate_copy.c
+@@ -1,9 +1,11 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copy providers for the batched migration pipeline. */
+ #include <linux/atomic.h>
++#include <linux/cxl_migrate.h>
+ #include <linux/init.h>
+ #include <linux/ktime.h>
+ #include <linux/migrate_copy.h>
++#include <linux/migrate_mode.h>
+ #include <linux/mm.h>
+ #include <linux/module.h>
+ #include <linux/proc_fs.h>
+@@ -21,6 +23,15 @@ static atomic64_t fallback_batches = ATOMIC64_INIT(0);
+ static atomic64_t fallback_pages = ATOMIC64_INIT(0);
+ static atomic64_t copy_errors = ATOMIC64_INIT(0);
+ 
++static unsigned int type2_opts;
++static atomic64_t type2_deferred_pages = ATOMIC64_INIT(0);
++static atomic64_t type2_light_batches = ATOMIC64_INIT(0);
++
++void type2_record_deferred(unsigned int nr)
++{
++	atomic64_add(nr, &type2_deferred_pages);
++}
++
+ int migrate_copy_register(const struct migrate_copy_ops *ops)
+ {
+ 	unsigned long flags;
+@@ -85,6 +96,13 @@ struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason)
+ 	if (batch) {
+ 		batch->mode = mode;
+ 		batch->reason = reason;
++		if ((reason == MR_M5_OFFLOAD || reason == MR_DAMON) &&
++		    mode == (OFFLOAD_COPY_BATCH_FPGA_CSR | OFFLOAD_UNMAP_OPT |
++			     OFFLOAD_PIPELINE_OPT)) {
++			batch->type2_opts = READ_ONCE(type2_opts);
++			if (batch->type2_opts & TYPE2_DEFER_PUT)
++				INIT_LIST_HEAD(&batch->deferred_src);
++		}
+ 	}
+ 	return batch;
+ }
+@@ -293,6 +311,8 @@ void migrate_copy_finish(struct migrate_copy_batch *batch)
+ 
+ void migrate_copy_release(struct migrate_copy_batch *batch)
+ {
++	if (batch && (batch->type2_opts & TYPE2_LIGHT_PROFILE))
++		atomic64_inc(&type2_light_batches);
+ 	migrate_copy_finish(batch);
+ 	kfree(batch);
+ }
+@@ -307,11 +327,55 @@ static int migrate_copy_stats_show(struct seq_file *m, void *v)
+ 	return 0;
+ }
+ 
++static ssize_t type2_opts_read(struct file *file, char __user *buf,
++			       size_t count, loff_t *ppos)
++{
++	char value[16];
++	int len = scnprintf(value, sizeof(value), "%u\n", READ_ONCE(type2_opts));
++
++	return simple_read_from_buffer(buf, count, ppos, value, len);
++}
++
++static ssize_t type2_opts_write(struct file *file, const char __user *buf,
++				size_t count, loff_t *ppos)
++{
++	unsigned int value;
++	int ret;
++
++	if (!count || count >= 16)
++		return -EINVAL;
++	ret = kstrtouint_from_user(buf, count, 10, &value);
++	if (ret)
++		return ret;
++	if (value & ~(TYPE2_DEFER_PUT | TYPE2_LIGHT_PROFILE))
++		return -EINVAL;
++	WRITE_ONCE(type2_opts, value);
++	return count;
++}
++
++static const struct proc_ops type2_opts_ops = {
++	.proc_read = type2_opts_read,
++	.proc_write = type2_opts_write,
++	.proc_lseek = default_llseek,
++};
++
++static int type2_stats_show(struct seq_file *m, void *v)
++{
++	seq_printf(m, "deferred_pages %lld\nlight_batches %lld\n",
++		   atomic64_read(&type2_deferred_pages),
++		   atomic64_read(&type2_light_batches));
++	return 0;
++}
++
+ static int __init migrate_copy_init(void)
+ {
+ 	if (!proc_create_single("migrate_copy_stats", 0444, NULL,
+ 				migrate_copy_stats_show))
+ 		return -ENOMEM;
++	if (!proc_create("type2_migrate_opts", 0644, NULL, &type2_opts_ops))
++		return -ENOMEM;
++	if (!proc_create_single("type2_migrate_stats", 0444, NULL, type2_stats_show))
++		return -ENOMEM;
+ 	return 0;
+ }
+ late_initcall(migrate_copy_init);

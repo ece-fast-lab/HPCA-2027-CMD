@@ -1,0 +1,11 @@
+patches/0001-migration-infrastructure.patch
+patches/0002-split-phase-unmap.patch
+patches/0003-split-phase-remap-cpu.patch
+patches/0004-streaming-remap.patch
+patches/0005-legacy-slicing.patch
+patches/0006-type2-copy.patch
+patches/0007-intel-dsa-copy.patch
+patches/0008-dsa-early-preparation.patch
+patches/0009-ucr-dsa-whole-batch.patch
+patches/0010-cxl-buffer-node.patch
+patches/0011-type2-ab.patch

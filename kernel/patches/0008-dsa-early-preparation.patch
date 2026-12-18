@@ -1,0 +1,1125 @@
+Subject: [PATCH 08/11] dsa early preparation
+
+Reserve DSA resources and prepare private destinations before fast unmap.
+
+diff --git a/Documentation/admin-guide/mm/dsa-migration-preparation.rst b/Documentation/admin-guide/mm/dsa-migration-preparation.rst
+new file mode 100644
+index 0000000000000000000000000000000000000000..d146c265ae0f52dd1486eb6487def126744d8289
+--- /dev/null
++++ b/Documentation/admin-guide/mm/dsa-migration-preparation.rst
+@@ -0,0 +1,141 @@
++DSA migration preparation and page retirement
++============================================
++
++The DSA provider separates private-resource preparation, page copying and
++remapping, and final resource release. The purpose is to move work outside
++the interval during which an application cannot access a migrating page.
++It does not change the copy selector, migration policy, or DSA work-queue
++configuration. The split-unmap pipelined DSA selector remains mode 84; CPU
++mode 80 and CXL mode 82 retain their existing providers. The chunk size is
++still controlled by the existing ``idxd_migrate.chunk_pages`` parameter;
++32 pages remains the configuration used for the comparison experiments.
++
++Scope and invariants
++--------------------
++
++The optimized path keeps the existing eligibility restrictions for base-page
++anonymous promotion. Unsupported folios use the existing migration path.
++No device submission or CPU fallback copy may occur before the source PTEs
++are replaced and the batched CPU TLB flush has completed. A folio lock alone
++does not prevent application writes through existing PTEs or stale TLB
++entries.
++
++The source and destination use separate streaming DMA mappings. The source
++mapping uses ``DMA_TO_DEVICE``; the private destination uses
++``DMA_FROM_DEVICE``. Both mappings must be retired after device completion
++and before returning that pair to the caller for remapping, CPU fallback,
++or freeing. This preserves the DMA API ownership contract, including cache
++maintenance or bounce-buffer copyback performed during unmapping. The
++implementation does not rely on SPR cache coherency to permit a live
++application mapping to share DMA ownership.
++
++Phase 1: prepare private resources before PTE unmapping
++------------------------------------------------------
++
++The provider's optional ``prepare_early()`` callback runs after folio
++preparation has locked the source and allocated and locked its private
++destination, and before the split-unmap stage removes source PTEs. It:
++
++* Claims a preallocated request slot and pins the selected provider and
++  work queue for the lifetime of that request.
++* Clears request storage and reserves hardware queue descriptor slots
++  nonblockingly, using an upper bound on the final eligible pair count.
++* Initializes fixed child-descriptor fields and pair-to-chunk indices. Source
++  and destination DMA addresses and final chunk sizing remain unfinished.
++* Maps the private destinations for DMA and records their identities and
++  mapping state independently of the sources.
++
++The coherent descriptor and completion buffers are still allocated when a
++work queue is initialized. Claiming a request during migration does not
++allocate those buffers again. Earlier reservation holds limited request and
++queue slots longer; inability to acquire them follows the existing safe
++fallback behavior without waiting for a slot while pages are inaccessible.
++
++Destination mapping can move earlier because the application cannot access
++the destination. Source mapping remains after the TLB flush. Mapping a
++source earlier would need a separate ownership and synchronization design;
++moving ``dma_map_page()`` unchanged could synchronize an old source image
++or bounce buffer while the application still writes to that page.
++
++Not every prepared pair will survive final eligibility checks. Cancellation
++must therefore retire any destination mapping before the associated folio
++is freed, retried, or exposed to CPU copying. This applies to preparation
++failure, split-unmap failure, a canceled batch, and pairs excluded during
++the final reconciliation. Mapping state must distinguish destination-only
++ownership from a fully mapped source/destination pair. Rollback never waits
++for device completion in an early-only request, because no DMA has been
++submitted.
++
++Phase 2: finalize after the flush and retire each completed pair
++---------------------------------------------------------------
++
++After the batched TLB flush, ordinary provider ``prepare()`` reconciles the
++final eligible pair list with the early request. It maps the accepted
++sources, assigns the final source and destination addresses, finishes chunk
++sizing and BATCH descriptors, and then allows asynchronous DSA submission.
++If early preparation was not used, DSA initializes the same fixed descriptor
++fields through its ordinary post-flush reservation path. A provider without
++the optional early callback retains its existing preparation flow.
++
++DSA completion is still observed once for each hardware chunk. A terminal
++completion and the corresponding DMA ordering barrier establish that the
++chunk's writes have finished. Its result is cached for later waits on other
++pairs in that chunk. A wait for one pair then unmaps only that pair's source
++and destination before returning it for remap. The first page no longer
++waits for streaming DMA unmapping of every other pair in the completed
++chunk. With 32-page chunks, this moves the other 31 pairs' unmapping work to
++their own waits; it does not eliminate that work.
++
++The same ownership rule applies when copying reports an error. The caller
++cannot execute CPU recovery or reuse a page until outstanding DMA for that
++pair has ended and both streaming mappings have been retired. A timeout
++without proof of quiescence cannot return ownership to the caller. Final
++release drains submitted work if normal iteration stops before every pair
++has been waited on.
++
++Phase 3: release request resources after remapping
++-------------------------------------------------
++
++The normal remap loop consumes each pair after its wait. Hardware queue
++descriptor slots, request storage, and provider/work-queue references stay
++owned until the batch's provider release. That release returns the slots and
++request after normal remapping; cancellation or incomplete iteration still
++drains outstanding work and retires remaining mappings before freeing any
++affected folios.
++
++This is deferred resource cleanup, not deferred DMA ownership cleanup.
++Folios for already consumed pairs may have been freed or reused, so final
++release must not dereference them. Retained descriptor/completion storage
++belongs to the request and remains valid until release. Holding source
++folio references until the end of the batch is not used to approximate
++this protocol, since extra references can change migration eligibility.
++
++The successful ordering is::
++
++  prepare and lock folios; allocate private destinations
++    -> reserve request/descriptors; DMA-map destinations
++    -> replace source PTEs; flush CPU TLBs
++    -> finalize eligible pairs; DMA-map sources; finish descriptors
++    -> submit DSA chunks asynchronously
++    -> observe a chunk's terminal completion once
++    -> DMA-unmap one source/destination pair; remap that pair
++       (repeat for remaining pairs and chunks)
++    -> release reserved descriptors, request and provider references
++
++Measurement and validation
++--------------------------
++
++The aggregate timing frame adds ``early_prepare`` (calls), ``dst_map``
++(pages), ``src_map`` (pages), and ``descriptor_release`` (descriptors) to the DSA
++stage set. Existing ``prepare`` includes both early and final preparation;
++``dma_cleanup`` still counts once per final copy chunk while accumulating
++separate pair-unmapping intervals and deferred descriptor release.
++:doc:`migration-offload-timing` describes nesting and parser compatibility.
++
++These changes require compilation and review before hardware validation.
++Compilation cannot establish page-content integrity, cancellation safety
++under live failures, or application-latency improvement. The first runtime
++comparison should keep the workload, migration policy, mode 84, outer
++batch, and 32-page chunk setting fixed so only the lifecycle change varies.
++No runtime test, kernel installation, or reboot is implied by implementing
++the three phases.
+diff --git a/Documentation/admin-guide/mm/index.rst b/Documentation/admin-guide/mm/index.rst
+index 8b35795b664bee614fd941f12ba3a7df937f3a6f..f1d6a3662429062dfc0823a242bb8faeaacfc835 100644
+--- a/Documentation/admin-guide/mm/index.rst
++++ b/Documentation/admin-guide/mm/index.rst
+@@ -27,10 +27,12 @@ the Linux memory management.
+    concepts
+    cma_debugfs
+    damon/index
++   dsa-migration-preparation
+    hugetlbpage
+    idle_page_tracking
+    ksm
+    memory-hotplug
++   migration-offload-timing
+    multigen_lru
+    nommu-mmap
+    numa_memory_policy
+diff --git a/Documentation/admin-guide/mm/migration-offload-timing.rst b/Documentation/admin-guide/mm/migration-offload-timing.rst
+index 8ed2c5c80cc23d71259bfa936e47e6daff9a4cfa..11d6d76a2e93d67f9e7654beb4bf853e805db684 100644
+--- a/Documentation/admin-guide/mm/migration-offload-timing.rst
++++ b/Documentation/admin-guide/mm/migration-offload-timing.rst
+@@ -70,12 +70,16 @@ unmap_prep         Per-folio preparation attempt. Without split-unmap mode,
+ unmap              Per-folio split-unmap finalization attempt.
+ tlb_flush          One batched TLB flush call.
+ prepare            One provider preparation attempt, including failure cleanup.
+-                   CPU selection has no provider preparation call.
++                   DSA adds both early preparation and final preparation to
++                   this total, counting each invocation separately. CPU
++                   selection has no provider preparation call.
+ submit             One provider submission call, or the whole synchronous CPU
+                    copy loop for CPU selection/pre-submission fallback.
+ wait               One provider wait call per folio, including cached chunk
+                    checks and DMA cleanup; excludes subsequent CPU recovery.
+ release            One provider release call, including any remaining drain.
++                   DSA also returns its descriptor slots here, after normal
++                   per-folio remapping.
+ remap              One post-copy folio move attempt, including metadata, PTE
+                    restoration, LRU updates, unlocks and source completion.
+ cpu_copy           CPU copy under CPU selection; count is attempted base pages.
+@@ -94,29 +98,67 @@ an absent provider instead contributes to ``fallback_batches``.
+ DSA-specific stages
+ -------------------
+ 
+-================ ===========================================================
+-Stage            Scope
+-================ ===========================================================
+-acquire          Request/work-queue selection attempt, including failed
+-                 acquisition.
+-reserve          Request initialization and descriptor reservation attempt.
+-map_build        DMA mapping and child/BATCH descriptor construction attempt.
+-prepare_cleanup  Rollback after a failed preparation attempt.
+-submit_chunk     One attempt to submit a hardware chunk.
+-chunk_wait       First status check through terminal completion observation
+-                 and ``dma_rmb()`` for one submitted chunk. Includes
+-                 descheduling.
+-dma_cleanup      DMA unmapping and descriptor release for one retired chunk,
+-                 including reserved chunks that were never submitted.
+-observed_latency Submission start through software observation of a terminal
+-                 completion, for one submitted chunk.
+-================ ===========================================================
+-
+-The first four stages count calls; the last four count chunks. Later per-page
+-waits for an already-consumed chunk do not increment chunk timing counts.
+-With 512 eligible pages and 16-page chunks, a fully submitted request has 32
++================== =========================================================
++Stage              Scope and count denominator
++================== =========================================================
++acquire            Request/work-queue selection attempt, including failed
++                   acquisition; calls.
++reserve            Request initialization, fixed child-descriptor fields and
++                   pair-to-chunk indices, and descriptor reservation attempt;
++                   calls.
++map_build          Early destination mapping and final DMA mapping plus
++                   child addresses and BATCH descriptor construction;
++                   calls to each phase.
++prepare_cleanup    Rollback after a failed preparation attempt, cancellation
++                   of a prepared pair, or an empty final request; calls.
++submit_chunk       One attempt to submit a hardware chunk; chunks.
++chunk_wait         First status check through terminal completion observation
++                   and ``dma_rmb()`` for one submitted chunk. Includes
++                   descheduling; chunks.
++dma_cleanup        Sum of DMA unmapping and descriptor-release durations for
++                   one final copy chunk, including final chunks that were
++                   never submitted; chunks.
++observed_latency   Submission start through software observation of a terminal
++                   completion for one submitted chunk; chunks.
++early_prepare      Optional provider preparation before PTE removal and the
++                   batched TLB flush, also included in ``prepare``; calls.
++dst_map            Destination ``dma_map_page()`` attempts; pages.
++src_map            Source ``dma_map_page()`` attempts, after the TLB flush;
++                   pages.
++descriptor_release Return of a reserved queue descriptor slot at normal
++                   provider release; descriptors.
++================== =========================================================
++
++Later per-page waits for a chunk whose completion has already been observed
++do not increment ``chunk_wait`` or ``observed_latency`` counts. They still
++release each page pair's own streaming DMA mappings before its remap. With
++512 eligible pages and 32-page chunks, a fully submitted request has 16
+ chunks. Partial batches may have fewer chunks and a smaller final chunk.
+ 
++``dma_cleanup`` retains one count per final copy chunk. Its duration adds the
++individual pair-unmapping intervals and deferred descriptor release, rather
++than measuring wall time from the first page's cleanup to the last page's
++cleanup. It consequently spans both ``wait`` and ``release``. Do not subtract
++the entire ``dma_cleanup`` total from ``wait``. ``descriptor_release`` overlaps
++that aggregate, so the two cannot be added to obtain total cleanup time.
++The descriptor counter also includes unused upper-bound reservations, which
++do not become final copy chunks and are excluded from ``dma_cleanup_cnt``.
++Descriptor slots are returned at provider release, after the normal remap
++loop; canceled early preparations release their resources before the
++corresponding folios are freed or reused. Rollback is charged to
++``prepare_cleanup`` rather than final-request ``dma_cleanup`` or
++``descriptor_release``.
++
++Early destination mapping occurs after successful folio preparation and
++before PTE removal. Its ``early_prepare`` time is not also charged to
++``unmap_prep`` or ``unmap``. Thus ``prepare`` remains one of the disjoint host
++stages that fit within ``batch``. Its average per call, and the average
++``map_build`` per call, are not directly comparable with a kernel that only
++invokes final preparation. For comparisons across these implementations,
++also report their aggregate duration per batch or per successfully copied
++page. See :doc:`dsa-migration-preparation` for lifecycle and cancellation
++requirements.
++
+ ``submitted_chunks``/``submitted_pages``, ``completed_chunks``,
+ ``success_chunks``/``error_chunks``, ``ready_chunks``/``polled_chunks``, and
+ ``unsubmitted_chunks`` describe chunk outcomes. Ready means terminal status
+@@ -129,8 +171,20 @@ DSA completion records have no hardware timestamp. ``observed_latency`` includes
+ submission overhead, queueing, execution, and delayed observation while earlier
+ folios are remapped. It is not pure hardware copy latency or exact overlap
+ duration, and it overlaps other chunks and host stages. ``chunk_wait`` measures
+-the completion delay exposed to the migration thread. It is nested inside
+-``wait``, while the detailed preparation stages are nested inside ``prepare``.
++the completion delay exposed to the migration thread. It is normally nested
++inside ``wait``; final draining can also charge it inside ``release``.
++Acquisition, reservation, DMA mapping, and descriptor construction are nested
++inside ``prepare``. ``early_prepare`` overlaps the early acquisition,
++reservation, and destination-map stages, and must not be added to them to
++construct a total.
++
++``prepare_cleanup`` is not always nested inside ``prepare``. A failed
++preparation callback includes its rollback in ``prepare``; cancellation during
++fast unmap is included in ``unmap``. Cancellation of a skipped pair can occur
++outside either stage, and an empty final request can be canceled during
++``release``. These cleanup durations remain part of ``batch``. Do not assume
++that subtracting the aggregate ``prepare_cleanup`` from ``prepare`` yields
++the successful preparation cost.
+ 
+ Dump format and parser
+ ----------------------
+@@ -167,3 +221,15 @@ integrity, not independent hardware or timing correctness.
+ The existing reset/workload/stop/proc-read/dmesg/parse workflow remains usable
+ with this parser update. These changes do not enable per-batch trace events,
+ install a kernel, or run workloads.
++
++The early-preparation counters extend the version-2 record set without
++changing its framing. The parser reads the advertised record count and the
++per-record stage name and denominator, so it writes these added counters to
++``log_time.csv`` and ``log_time_timing.csv`` without a stage allowlist. CPU and
++CXL stage sets are unchanged. The existing ``validate_dsa_timing.py`` checks
++a subset of stages and the disjoint host-stage sum; its fixed
++``stage_timings`` JSON list does not automatically include the four new
++stages. Use the detailed CSV to inspect them until that summary list is
++extended. As before, successful fully submitted requests must preserve
++``dma_cleanup_cnt == completed_chunks``; partial submission can legitimately
++leave additional retired, unsubmitted final copy chunks.
+diff --git a/drivers/dma/idxd/migrate.c b/drivers/dma/idxd/migrate.c
+index d95c355a2662f9694ea6e176a515543b58b55ba6..87ee4264c9ccd0d07161b484df686b0085788e05 100644
+--- a/drivers/dma/idxd/migrate.c
++++ b/drivers/dma/idxd/migrate.c
+@@ -30,7 +30,11 @@ struct migrate_dsa_wq;
+ struct migrate_dsa_map {
+ 	dma_addr_t src;
+ 	dma_addr_t dst;
+-	bool mapped;
++	/* Identity only: a cancelled or retired folio may already be freed. */
++	struct folio *src_folio;
++	struct folio *dst_folio;
++	bool src_mapped;
++	bool dst_mapped;
+ };
+ 
+ struct migrate_dsa_chunk {
+@@ -38,6 +42,7 @@ struct migrate_dsa_chunk {
+ 	unsigned int first;
+ 	unsigned int nr;
+ 	u64 submit_start_ns;
++	u64 cleanup_ns;
+ 	int result;
+ 	bool submitted;
+ 	bool done;
+@@ -54,6 +59,8 @@ struct migrate_dsa_request {
+ 	u16 pair_chunk[MIGRATE_COPY_MAX_PAIRS];
+ 	unsigned int nr;
+ 	unsigned int nr_chunks;
++	unsigned int nr_reserved;
++	bool prepared;
+ 	bool busy;
+ };
+ 
+@@ -125,100 +132,307 @@ static void migrate_dsa_unmap(struct migrate_dsa_request *req,
+ 	struct migrate_dsa_map *map = &req->maps[index];
+ 	struct device *dev = migrate_dsa_dev(req);
+ 
+-	if (!map->mapped)
++	/* DMA addresses and ownership flags remain valid after folio retirement. */
++	if (map->src_mapped) {
++		dma_unmap_page(dev, map->src, PAGE_SIZE, DMA_TO_DEVICE);
++		map->src_mapped = false;
++	}
++	if (map->dst_mapped) {
++		dma_unmap_page(dev, map->dst, PAGE_SIZE, DMA_FROM_DEVICE);
++		map->dst_mapped = false;
++	}
++}
++
++/* No descriptor has been submitted on any preparation/cancellation path. */
++static void migrate_dsa_abort(struct migrate_copy_batch *batch)
++{
++	struct migrate_dsa_request *req = batch->private;
++	u64 start_ns = ktime_get_ns();
++	unsigned int i;
++
++	if (!req)
+ 		return;
+-	dma_unmap_page(dev, map->src, PAGE_SIZE, DMA_TO_DEVICE);
+-	dma_unmap_page(dev, map->dst, PAGE_SIZE, DMA_FROM_DEVICE);
+-	map->mapped = false;
++	for (i = 0; i < req->nr; i++)
++		migrate_dsa_unmap(req, i);
++	for (i = 0; i < req->nr_reserved; i++) {
++		if (req->chunks[i].desc) {
++			idxd_free_desc(req->mwq->wq, req->chunks[i].desc);
++			req->chunks[i].desc = NULL;
++		}
++	}
++	batch->private = NULL;
++	migrate_dsa_put(req);
++	migrate_profile_add(&batch->profile, MP_DSA_PREPARE_CLEANUP,
++			    ktime_get_ns() - start_ns, 1);
+ }
+ 
+-static int migrate_dsa_prepare(struct migrate_copy_batch *batch)
++static int migrate_dsa_reserve(struct migrate_copy_batch *batch,
++			       unsigned int nr, int nid)
+ {
+ 	struct migrate_profile *profile = &batch->profile;
+ 	struct migrate_dsa_request *req;
+-	struct idxd_wq *wq;
+-	struct device *dev;
+ 	unsigned int i;
+-	enum migrate_profile_stage stage;
+ 	u64 start_ns;
+-	int ret = -ENOMEM;
+-
+-	if (!batch->nr || batch->nr > MIGRATE_COPY_MAX_PAIRS)
+-		return -EINVAL;
+-	/* The migration caller additionally restricts the promotion topology. */
+-	for (i = 0; i < batch->nr; i++) {
+-		if (folio_order(batch->pairs[i].src) ||
+-		    folio_order(batch->pairs[i].dst) ||
+-		    !folio_test_anon(batch->pairs[i].src))
+-			return -EOPNOTSUPP;
+-	}
++	int ret = 0;
+ 
+ 	start_ns = ktime_get_ns();
+-	req = migrate_dsa_get(folio_nid(batch->pairs[0].dst));
++	req = migrate_dsa_get(nid);
+ 	migrate_profile_add(profile, MP_DSA_ACQUIRE,
+ 			    ktime_get_ns() - start_ns, 1);
+ 	if (!req)
+ 		return -EBUSY;
+-	/* Include request initialization in descriptor reservation overhead. */
+-	stage = MP_DSA_RESERVE;
++
++	/* Coherent request storage was allocated at probe; claim and reset it. */
+ 	start_ns = ktime_get_ns();
+-	wq = req->mwq->wq;
+-	dev = migrate_dsa_dev(req);
+-	req->nr = batch->nr;
+-	req->nr_chunks = DIV_ROUND_UP(req->nr, chunk_pages);
++	req->nr = nr;
++	req->nr_chunks = DIV_ROUND_UP(nr, chunk_pages);
++	req->nr_reserved = req->nr_chunks;
++	req->prepared = false;
+ 	memset(req->maps, 0, sizeof(req->maps));
+ 	memset(req->chunks, 0, sizeof(req->chunks));
+ 	memset(req->descs, 0, MIGRATE_DESCS_SIZE);
+ 	memset(req->comps, 0, MIGRATE_COMPS_SIZE);
++	batch->private = req;
++	/* Final accepted pairs occupy this prefix after ordered compaction. */
++	for (i = 0; i < nr; i++) {
++		struct dsa_hw_desc *hw = &req->descs[i];
+ 
+-	/* Reserve every queue entry before issuing any DMA. */
+-	for (i = 0; i < req->nr_chunks; i++) {
+-		struct migrate_dsa_chunk *chunk = &req->chunks[i];
+-		struct idxd_desc *desc = idxd_alloc_desc(wq, IDXD_OP_NONBLOCK);
++		req->pair_chunk[i] = i / chunk_pages;
++		hw->opcode = DSA_OPCODE_MEMMOVE;
++		hw->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
++		hw->xfer_size = PAGE_SIZE;
++		hw->completion_addr = req->comps_dma + i * sizeof(*req->comps);
++		if (device_pasid_enabled(req->mwq->wq->idxd))
++			hw->pasid = req->mwq->wq->idxd->pasid;
++	}
++
++	/* Reserve an upper bound without blocking or issuing any DMA. */
++	for (i = 0; i < req->nr_reserved; i++) {
++		struct idxd_desc *desc;
+ 
++		desc = idxd_alloc_desc(req->mwq->wq, IDXD_OP_NONBLOCK);
+ 		if (IS_ERR(desc)) {
+ 			ret = PTR_ERR(desc);
+-			goto fail;
++			break;
+ 		}
+-		chunk->desc = desc;
+-		chunk->first = i * chunk_pages;
+-		chunk->nr = min(chunk_pages, req->nr - chunk->first);
+-		chunk->result = -EIO;
++		req->chunks[i].desc = desc;
++		req->chunks[i].result = -EIO;
+ 	}
+-	migrate_profile_add(profile, stage, ktime_get_ns() - start_ns, 1);
++	migrate_profile_add(profile, MP_DSA_RESERVE,
++			    ktime_get_ns() - start_ns, 1);
++	if (ret)
++		migrate_dsa_abort(batch);
++	return ret;
++}
++
++static int migrate_dsa_map_dst(struct migrate_copy_batch *batch,
++			       struct migrate_dsa_map *map, struct folio *dst)
++{
++	struct migrate_dsa_request *req = batch->private;
++	struct device *dev = migrate_dsa_dev(req);
++	u64 start_ns = ktime_get_ns();
++
++	map->dst = dma_map_page(dev, &dst->page, 0, PAGE_SIZE, DMA_FROM_DEVICE);
++	map->dst_mapped = !dma_mapping_error(dev, map->dst);
++	migrate_profile_add(&batch->profile, MP_DSA_DST_MAP,
++			    ktime_get_ns() - start_ns, 1);
++	return map->dst_mapped ? 0 : -ENOMEM;
++}
++
++static int migrate_dsa_map_src(struct migrate_copy_batch *batch,
++			       struct migrate_dsa_map *map, struct folio *src)
++{
++	struct migrate_dsa_request *req = batch->private;
++	struct device *dev = migrate_dsa_dev(req);
++	u64 start_ns = ktime_get_ns();
++
++	map->src = dma_map_page(dev, &src->page, 0, PAGE_SIZE, DMA_TO_DEVICE);
++	map->src_mapped = !dma_mapping_error(dev, map->src);
++	migrate_profile_add(&batch->profile, MP_DSA_SRC_MAP,
++			    ktime_get_ns() - start_ns, 1);
++	return map->src_mapped ? 0 : -ENOMEM;
++}
++
++static bool migrate_dsa_early_candidate(struct folio *src, struct folio *dst)
++{
++	/* Final migration eligibility must still be checked after the TLB flush. */
++	return !folio_order(src) && !folio_order(dst) && folio_test_anon(src) &&
++		folio_nid(src) == 2 && (folio_nid(dst) == 0 || folio_nid(dst) == 1);
++}
+ 
+-	stage = MP_DSA_MAP_BUILD;
++static int migrate_dsa_prepare_early(struct migrate_copy_batch *batch,
++				     struct list_head *src_folios,
++				     struct list_head *dst_folios)
++{
++	struct list_head *src_pos = src_folios->next;
++	struct list_head *dst_pos = dst_folios->next;
++	struct migrate_dsa_request *req;
++	struct folio *src, *dst;
++	unsigned int nr = 0, i = 0;
++	u64 start_ns;
++	int nid = NUMA_NO_NODE, ret;
++
++	/* Lists stay parallel and locked until fast unmap accepts/cancels each. */
++	while (src_pos != src_folios && dst_pos != dst_folios) {
++		src = list_entry(src_pos, struct folio, lru);
++		dst = list_entry(dst_pos, struct folio, lru);
++		if (migrate_dsa_early_candidate(src, dst)) {
++			if (++nr > MIGRATE_COPY_MAX_PAIRS)
++				return -E2BIG;
++			if (nid == NUMA_NO_NODE)
++				nid = folio_nid(dst);
++		}
++		src_pos = src_pos->next;
++		dst_pos = dst_pos->next;
++	}
++	if (src_pos != src_folios || dst_pos != dst_folios)
++		return -EINVAL;
++	if (!nr)
++		return 0;
++
++	ret = migrate_dsa_reserve(batch, nr, nid);
++	if (ret)
++		return ret;
++	req = batch->private;
++	start_ns = ktime_get_ns();
++	dst_pos = dst_folios->next;
++	list_for_each_entry(src, src_folios, lru) {
++		struct migrate_dsa_map *map;
++
++		dst = list_entry(dst_pos, struct folio, lru);
++		dst_pos = dst_pos->next;
++		if (!migrate_dsa_early_candidate(src, dst))
++			continue;
++		map = &req->maps[i++];
++		map->src_folio = src;
++		map->dst_folio = dst;
++		/*
++		 * Only the private destination changes DMA ownership here. Source
++		 * PTEs are still writable; do not map or read source data yet.
++		 */
++		ret = migrate_dsa_map_dst(batch, map, dst);
++		if (ret) {
++			migrate_profile_add(&batch->profile, MP_DSA_MAP_BUILD,
++					    ktime_get_ns() - start_ns, 1);
++			migrate_dsa_abort(batch);
++			return ret;
++		}
++	}
++	migrate_profile_add(&batch->profile, MP_DSA_MAP_BUILD,
++			    ktime_get_ns() - start_ns, 1);
++	return 0;
++}
++
++static void migrate_dsa_cancel_pair(struct migrate_copy_batch *batch,
++				    struct folio *dst)
++{
++	struct migrate_dsa_request *req = batch->private;
++	unsigned int i;
++	u64 start_ns;
++
++	if (!req)
++		return;
++	/* Rejections are uncommon; accepted pairs use the linear final pass. */
++	for (i = 0; i < req->nr; i++) {
++		if (req->maps[i].dst_folio != dst)
++			continue;
++		start_ns = ktime_get_ns();
++		migrate_dsa_unmap(req, i);
++		req->maps[i].src_folio = NULL;
++		req->maps[i].dst_folio = NULL;
++		migrate_profile_add(&batch->profile, MP_DSA_PREPARE_CLEANUP,
++				    ktime_get_ns() - start_ns, 1);
++		break;
++	}
++}
++
++/* Final accepted pairs are a compact, ordered subset of the prepared lists. */
++static int migrate_dsa_reconcile(struct migrate_copy_batch *batch)
++{
++	struct migrate_dsa_request *req = batch->private;
++	unsigned int i, cursor = 0;
++
++	for (i = 0; i < batch->nr; i++) {
++		struct migrate_copy_pair *pair = &batch->pairs[i];
++
++		while (cursor < req->nr &&
++		       (req->maps[cursor].src_folio != pair->src ||
++			req->maps[cursor].dst_folio != pair->dst)) {
++			migrate_dsa_unmap(req, cursor);
++			cursor++;
++		}
++		if (cursor == req->nr || !req->maps[cursor].dst_mapped)
++			return -EINVAL;
++		if (cursor != i) {
++			req->maps[i] = req->maps[cursor];
++			/* Transfer ownership, including partial-failure unwind. */
++			memset(&req->maps[cursor], 0, sizeof(req->maps[cursor]));
++		}
++		cursor++;
++	}
++	while (cursor < req->nr)
++		migrate_dsa_unmap(req, cursor++);
++	req->nr = batch->nr;
++	req->nr_chunks = DIV_ROUND_UP(req->nr, chunk_pages);
++	return 0;
++}
++
++static int migrate_dsa_prepare(struct migrate_copy_batch *batch)
++{
++	struct migrate_profile *profile = &batch->profile;
++	struct migrate_dsa_request *req;
++	unsigned int i;
++	u64 start_ns;
++	int ret = -EINVAL;
++
++	if (!batch->nr || batch->nr > MIGRATE_COPY_MAX_PAIRS)
++		goto abort;
++	/* The migration caller additionally restricts the promotion topology. */
++	for (i = 0; i < batch->nr; i++) {
++		if (folio_order(batch->pairs[i].src) ||
++		    folio_order(batch->pairs[i].dst) ||
++		    !folio_test_anon(batch->pairs[i].src)) {
++			ret = -EOPNOTSUPP;
++			goto abort;
++		}
++	}
++
++	if (batch->private) {
++		ret = migrate_dsa_reconcile(batch);
++		if (ret)
++			goto abort;
++	} else {
++		/* Non-split callers retain the original post-flush preparation. */
++		ret = migrate_dsa_reserve(batch, batch->nr,
++					  folio_nid(batch->pairs[0].dst));
++		if (ret)
++			return ret;
++	}
++	req = batch->private;
+ 	start_ns = ktime_get_ns();
+ 	for (i = 0; i < req->nr; i++) {
+ 		struct migrate_dsa_map *map = &req->maps[i];
+ 		struct dsa_hw_desc *hw = &req->descs[i];
+ 
+-		map->src = dma_map_page(dev, &batch->pairs[i].src->page,
+-				       0, PAGE_SIZE, DMA_TO_DEVICE);
+-		if (dma_mapping_error(dev, map->src))
+-			goto fail;
+-		map->dst = dma_map_page(dev, &batch->pairs[i].dst->page,
+-				       0, PAGE_SIZE, DMA_FROM_DEVICE);
+-		if (dma_mapping_error(dev, map->dst)) {
+-			dma_unmap_page(dev, map->src, PAGE_SIZE, DMA_TO_DEVICE);
++		/* The caller has completed the CPU TLB flush before this point. */
++		ret = migrate_dsa_map_src(batch, map, batch->pairs[i].src);
++		if (ret)
+ 			goto fail;
++		if (!map->dst_mapped) {
++			ret = migrate_dsa_map_dst(batch, map, batch->pairs[i].dst);
++			if (ret)
++				goto fail;
+ 		}
+-		map->mapped = true;
+-		req->pair_chunk[i] = i / chunk_pages;
+-		hw->opcode = DSA_OPCODE_MEMMOVE;
+-		hw->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
+ 		hw->src_addr = map->src;
+ 		hw->dst_addr = map->dst;
+-		hw->xfer_size = PAGE_SIZE;
+-		hw->completion_addr = req->comps_dma + i * sizeof(*req->comps);
+-		if (device_pasid_enabled(wq->idxd))
+-			hw->pasid = wq->idxd->pasid;
+ 	}
+ 
+ 	for (i = 0; i < req->nr_chunks; i++) {
+ 		struct migrate_dsa_chunk *chunk = &req->chunks[i];
+ 		struct dsa_hw_desc *hw = chunk->desc->hw;
+ 
++		chunk->first = i * chunk_pages;
++		chunk->nr = min(chunk_pages, req->nr - chunk->first);
+ 		/* SPR BATCH needs at least two entries; submit a singleton directly. */
+ 		if (chunk->nr == 1) {
+ 			*hw = req->descs[chunk->first];
+@@ -236,23 +450,14 @@ static int migrate_dsa_prepare(struct migrate_copy_batch *batch)
+ 		 * on partial/error completion (DSA specification, section 3.9).
+ 		 */
+ 	}
+-	migrate_profile_add(profile, stage, ktime_get_ns() - start_ns, 1);
+-
+-	batch->private = req;
++	migrate_profile_add(profile, MP_DSA_MAP_BUILD, ktime_get_ns() - start_ns, 1);
++	req->prepared = true;
+ 	return 0;
+ 
+ fail:
+-	migrate_profile_add(profile, stage, ktime_get_ns() - start_ns, 1);
+-	start_ns = ktime_get_ns();
+-	for (i = 0; i < req->nr; i++)
+-		migrate_dsa_unmap(req, i);
+-	for (i = 0; i < req->nr_chunks; i++) {
+-		if (req->chunks[i].desc)
+-			idxd_free_desc(wq, req->chunks[i].desc);
+-	}
+-	migrate_dsa_put(req);
+-	migrate_profile_add(profile, MP_DSA_PREPARE_CLEANUP,
+-			    ktime_get_ns() - start_ns, 1);
++	migrate_profile_add(profile, MP_DSA_MAP_BUILD, ktime_get_ns() - start_ns, 1);
++abort:
++	migrate_dsa_abort(batch);
+ 	return ret;
+ }
+ 
+@@ -287,7 +492,7 @@ static int migrate_dsa_wait_chunk(struct migrate_dsa_request *req,
+ 				  struct migrate_profile *profile)
+ {
+ 	unsigned long deadline = jiffies + MIGRATE_STALL_TIMEOUT;
+-	unsigned int i, spins = 0;
++	unsigned int spins = 0;
+ 	bool warned = false, polled = false;
+ 	u64 start_ns, observed_ns;
+ 	u8 status;
+@@ -296,7 +501,7 @@ static int migrate_dsa_wait_chunk(struct migrate_dsa_request *req,
+ 		return chunk->result;
+ 	if (!chunk->submitted) {
+ 		migrate_profile_count(profile, MPE_DSA_UNSUBMITTED_CHUNKS, 1);
+-		goto unmap;
++		goto done;
+ 	}
+ 
+ 	/* A chunk can be waited on for every child; measure its first wait only. */
+@@ -339,34 +544,78 @@ static int migrate_dsa_wait_chunk(struct migrate_dsa_request *req,
+ 			"migration copy wq %d completed with DSA status %#x\n",
+ 			req->mwq->wq->id, status);
+ 
+-unmap:
+-	start_ns = ktime_get_ns();
+-	/* The caller may free folios immediately after this function returns. */
+-	for (i = chunk->first; i < chunk->first + chunk->nr; i++)
+-		migrate_dsa_unmap(req, i);
+-	idxd_free_desc(req->mwq->wq, chunk->desc);
+-	chunk->desc = NULL;
++done:
++	/* Cache terminal status; pair ownership is returned by wait(index). */
+ 	chunk->done = true;
+-	migrate_profile_add(profile, MP_DSA_DMA_CLEANUP,
+-			    ktime_get_ns() - start_ns, 1);
+ 	return chunk->result;
+ }
+ 
+ static int migrate_dsa_wait(struct migrate_copy_batch *batch, unsigned int index)
+ {
+ 	struct migrate_dsa_request *req = batch->private;
++	struct migrate_dsa_chunk *chunk = &req->chunks[req->pair_chunk[index]];
++	u64 start_ns;
++	int ret;
+ 
+-	return migrate_dsa_wait_chunk(req, &req->chunks[req->pair_chunk[index]],
+-				      &batch->profile);
++	ret = migrate_dsa_wait_chunk(req, chunk, &batch->profile);
++	start_ns = ktime_get_ns();
++	/*
++	 * Retire this pair, not the entire completion group. The caller may now
++	 * remap its destination and release its source before waiting again.
++	 * This also returns CPU ownership before any copy-error fallback.
++	 */
++	migrate_dsa_unmap(req, index);
++	chunk->cleanup_ns += ktime_get_ns() - start_ns;
++	return ret;
+ }
+ 
+ static void migrate_dsa_release(struct migrate_copy_batch *batch)
+ {
+ 	struct migrate_dsa_request *req = batch->private;
+-	unsigned int i;
++	unsigned int i, j;
++	u64 start_ns, elapsed_ns;
+ 
++	if (!req)
++		return;
++	if (!req->prepared) {
++		/* All candidates may have failed unmapping/final eligibility. */
++		migrate_dsa_abort(batch);
++		return;
++	}
++	/* Do not release any storage while a submitted chunk can still DMA. */
+ 	for (i = 0; i < req->nr_chunks; i++)
+ 		migrate_dsa_wait_chunk(req, &req->chunks[i], &batch->profile);
++	for (i = 0; i < req->nr_chunks; i++) {
++		struct migrate_dsa_chunk *chunk = &req->chunks[i];
++
++		for (j = chunk->first; j < chunk->first + chunk->nr; j++) {
++			if (!req->maps[j].src_mapped && !req->maps[j].dst_mapped)
++				continue;
++			start_ns = ktime_get_ns();
++			migrate_dsa_unmap(req, j);
++			chunk->cleanup_ns += ktime_get_ns() - start_ns;
++		}
++	}
++	/*
++	 * The normal caller has remapped every copied pair before release().
++	 * Keep descriptors/request storage until here, including reservations
++	 * made redundant by final eligibility. Do not dereference saved folios.
++	 */
++	for (i = 0; i < req->nr_reserved; i++) {
++		struct migrate_dsa_chunk *chunk = &req->chunks[i];
++
++		start_ns = ktime_get_ns();
++		idxd_free_desc(req->mwq->wq, chunk->desc);
++		chunk->desc = NULL;
++		elapsed_ns = ktime_get_ns() - start_ns;
++		migrate_profile_add(&batch->profile, MP_DSA_DESCRIPTOR_RELEASE,
++				    elapsed_ns, 1);
++		if (i < req->nr_chunks) {
++			/* Preserve the existing per-copy-chunk cleanup denominator. */
++			migrate_profile_add(&batch->profile, MP_DSA_DMA_CLEANUP,
++					    chunk->cleanup_ns + elapsed_ns, 1);
++		}
++	}
+ 	batch->private = NULL;
+ 	migrate_dsa_put(req);
+ }
+@@ -374,6 +623,8 @@ static void migrate_dsa_release(struct migrate_copy_batch *batch)
+ static const struct migrate_copy_ops migrate_dsa_ops = {
+ 	.owner = THIS_MODULE,
+ 	.mask = MIGRATE_COPY_DSA,
++	.prepare_early = migrate_dsa_prepare_early,
++	.cancel_pair = migrate_dsa_cancel_pair,
+ 	.prepare = migrate_dsa_prepare,
+ 	.submit = migrate_dsa_submit,
+ 	.wait = migrate_dsa_wait,
+diff --git a/include/linux/migrate_copy.h b/include/linux/migrate_copy.h
+index d5ade47e04614a394ae2419f8f5c691250cdeb13..671d56f6b0bf77f376ffe9270202bb5a9af75231 100644
+--- a/include/linux/migrate_copy.h
++++ b/include/linux/migrate_copy.h
+@@ -6,6 +6,7 @@
+ #include <linux/migrate_profile.h>
+ 
+ struct folio;
++struct list_head;
+ struct module;
+ struct migrate_copy_ops;
+ 
+@@ -30,6 +31,7 @@ struct migrate_copy_batch {
+ 	int reason;
+ 	unsigned int nr;
+ 	bool submitted;
++	bool early_attempted;
+ 	struct migrate_profile profile;
+ 	struct migrate_copy_pair pairs[MIGRATE_COPY_MAX_PAIRS];
+ };
+@@ -38,6 +40,18 @@ struct migrate_copy_ops {
+ 	struct module *owner;
+ 	/* Backend bits accepted by this provider. */
+ 	unsigned int mask;
++	/*
++	 * Optional pair of callbacks. The parallel lists contain locked source
++	 * and private destination folios, before removal of source CPU PTEs.
++	 * Reserve resources and map destinations only; do not modify the lists,
++	 * map sources, or issue DMA. Failure must release all private resources.
++	 * prepare() later receives the accepted subset in the same list order.
++	 */
++	int (*prepare_early)(struct migrate_copy_batch *batch,
++			     struct list_head *src_folios,
++			     struct list_head *dst_folios);
++	/* Cancel an unsubmitted destination before it is freed or CPU copied. */
++	void (*cancel_pair)(struct migrate_copy_batch *batch, struct folio *dst);
+ 	/* Failure must release private resources; no DMA may have been issued. */
+ 	int (*prepare)(struct migrate_copy_batch *batch);
+ 	/* Record partial submission failures in private state for wait(). */
+@@ -61,6 +75,11 @@ int migrate_copy_register(const struct migrate_copy_ops *ops);
+ void migrate_copy_unregister(const struct migrate_copy_ops *ops);
+ 
+ struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason);
++void migrate_copy_prepare_early(struct migrate_copy_batch *batch,
++				struct list_head *src_folios,
++				struct list_head *dst_folios);
++void migrate_copy_cancel_pair(struct migrate_copy_batch *batch,
++			      struct folio *dst);
+ int migrate_copy_add(struct migrate_copy_batch *batch, struct folio *dst,
+ 		     struct folio *src);
+ void migrate_copy_submit(struct migrate_copy_batch *batch);
+diff --git a/include/linux/migrate_profile.h b/include/linux/migrate_profile.h
+index 67757ee2c5aea2dd663b753d7d801bd755f1e9c1..ed18fa951eabddcf68e43792dfce9f50b706e345 100644
+--- a/include/linux/migrate_profile.h
++++ b/include/linux/migrate_profile.h
+@@ -27,6 +27,10 @@ enum migrate_profile_stage {
+ 	MP_DSA_WAIT,
+ 	MP_DSA_DMA_CLEANUP,
+ 	MP_DSA_OBSERVED_LATENCY,
++	MP_DSA_EARLY_PREPARE,
++	MP_DSA_DST_MAP,
++	MP_DSA_SRC_MAP,
++	MP_DSA_DESCRIPTOR_RELEASE,
+ 	MP_NR,
+ };
+ 
+diff --git a/mm/migrate.c b/mm/migrate.c
+index 03f37454c5a6f618bd42963307994df40e5309c2..bbcd01e52c9021d3e6e133066e179af9281dc4c6 100644
+--- a/mm/migrate.c
++++ b/mm/migrate.c
+@@ -1330,7 +1330,8 @@ static int migrate_folio_unmap_fast(free_folio_t put_new_folio,
+ 				    unsigned long private, struct folio *src,
+ 				    struct folio *dst, enum migrate_mode mode,
+ 				    enum migrate_reason reason,
+-				    struct list_head *ret)
++				    struct list_head *ret,
++				    struct migrate_copy_batch *copy)
+ {
+ 	u64 step_start_ns;
+ 	struct anon_vma *anon_vma = NULL;
+@@ -1378,6 +1379,7 @@ static int migrate_folio_unmap_fast(free_folio_t put_new_folio,
+ 	}
+ 
+ 	pr_info("undo in unmap_fast\n");
++	migrate_copy_cancel_pair(copy, dst);
+ 	migrate_folio_undo_src(src, old_page_state, anon_vma, locked, NULL);
+ 	migrate_folio_undo_dst(dst, dst_locked, put_new_folio, private);
+ 	return -EAGAIN;
+@@ -2597,6 +2599,7 @@ static int sliced_copy_issue(struct list_head *unmap_folios,
+ 			list_move_tail(&src->lru, src_done_folios);
+ 			list_move_tail(&dst->lru, dst_done_folios);
+ 		} else {
++			migrate_copy_cancel_pair(copy, dst);
+ 			list_move_tail(&src->lru, src_skipped_folios);
+ 			list_move_tail(&dst->lru, dst_skipped_folios);
+ 		}
+@@ -3192,6 +3195,9 @@ static int migrate_pages_batch(struct list_head *from,
+ 
+ finalize_unmap:
+ 	if (copy_mode & OFFLOAD_UNMAP_OPT) {
++		/* Only private destinations may be DMA mapped before CPU unmap. */
++		migrate_copy_prepare_early(copy, &prep_unmap_folios,
++					   &prep_dst_folios);
+ 		if (!list_empty(&prep_unmap_folios)) {
+ 			BUG_ON(list_empty(&prep_dst_folios));
+ 			while (!list_empty(&prep_unmap_folios)) {
+@@ -3211,7 +3217,7 @@ finalize_unmap:
+ 				rc = migrate_folio_unmap_fast(put_new_folio,
+ 							      private, folio,
+ 							      dst, mode, reason,
+-							      NULL);
++							      NULL, copy);
+ 				migrate_profile_record(copy_mode, reason, MP_UNMAP,
+ 						       ktime_get_ns() - folio_start_ns, 1);
+ 
+@@ -3358,6 +3364,7 @@ out:
+ 			 * Prep-stage folios have not installed migration entries
+ 			 * yet, so only unlock/put them back.
+ 			 */
++			migrate_copy_cancel_pair(copy, dst);
+ 			migrate_folio_undo_src(folio, false, NULL, true,
+ 					       ret_folios);
+ 			migrate_folio_undo_dst(dst, true, put_new_folio, private);
+@@ -3376,6 +3383,7 @@ out:
+ 			struct anon_vma *anon_vma = NULL;
+ 
+ 			folio_start_ns = ktime_get_ns();
++			migrate_copy_cancel_pair(copy, dst);
+ 			__migrate_folio_extract(dst, &old_page_state,
+ 						&anon_vma);
+ 			migrate_folio_undo_src(folio,
+diff --git a/mm/migrate_copy.c b/mm/migrate_copy.c
+index 51a9871f79c3021627fefc5b728bc0eb7174e32c..db9b7a8375010a04a54385b937ad4398fa76789c 100644
+--- a/mm/migrate_copy.c
++++ b/mm/migrate_copy.c
+@@ -27,7 +27,8 @@ int migrate_copy_register(const struct migrate_copy_ops *ops)
+ 	int i, ret = 0;
+ 
+ 	if (!ops || !ops->mask || (ops->mask & ~MIGRATE_COPY_BACKEND_MASK) ||
+-	    !ops->prepare || !ops->submit || !ops->wait || !ops->release)
++	    !ops->prepare || !ops->submit || !ops->wait || !ops->release ||
++	    (!!ops->prepare_early != !!ops->cancel_pair))
+ 		return -EINVAL;
+ 
+ 	spin_lock_irqsave(&copy_provider_lock, flags);
+@@ -59,6 +60,22 @@ void migrate_copy_unregister(const struct migrate_copy_ops *ops)
+ }
+ EXPORT_SYMBOL_GPL(migrate_copy_unregister);
+ 
++static const struct migrate_copy_ops *migrate_copy_get(unsigned int backend)
++{
++	const struct migrate_copy_ops *ops = NULL;
++	unsigned long flags;
++
++	if (!backend || !is_power_of_2(backend))
++		return NULL;
++
++	spin_lock_irqsave(&copy_provider_lock, flags);
++	ops = copy_providers[__ffs(backend)];
++	if (ops && !try_module_get(ops->owner))
++		ops = NULL;
++	spin_unlock_irqrestore(&copy_provider_lock, flags);
++	return ops;
++}
++
+ struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason)
+ {
+ 	struct migrate_copy_batch *batch;
+@@ -72,6 +89,50 @@ struct migrate_copy_batch *migrate_copy_alloc(unsigned int mode, int reason)
+ 	return batch;
+ }
+ 
++void migrate_copy_prepare_early(struct migrate_copy_batch *batch,
++				struct list_head *src_folios,
++				struct list_head *dst_folios)
++{
++	const struct migrate_copy_ops *ops;
++	u64 start_ns, elapsed_ns;
++	int ret;
++
++	if (!batch || batch->submitted || batch->early_attempted ||
++	    (batch->mode & MIGRATE_COPY_BACKEND_MASK) != MIGRATE_COPY_DSA ||
++	    list_empty(src_folios))
++		return;
++
++	ops = migrate_copy_get(MIGRATE_COPY_DSA);
++	if (ops && !ops->prepare_early) {
++		module_put(ops->owner);
++		return;
++	}
++	/* A failed early attempt falls back only after the TLB flush. */
++	batch->early_attempted = true;
++	batch->ops = ops;
++	if (!ops)
++		return;
++
++	start_ns = ktime_get_ns();
++	ret = ops->prepare_early(batch, src_folios, dst_folios);
++	elapsed_ns = ktime_get_ns() - start_ns;
++	migrate_profile_add(&batch->profile, MP_PREPARE, elapsed_ns, 1);
++	migrate_profile_add(&batch->profile, MP_DSA_EARLY_PREPARE, elapsed_ns, 1);
++	if (ret) {
++		migrate_profile_count(&batch->profile, MPE_PREPARE_FAILURES, 1);
++		batch->ops = NULL;
++		module_put(ops->owner);
++	}
++}
++
++void migrate_copy_cancel_pair(struct migrate_copy_batch *batch,
++			      struct folio *dst)
++{
++	if (batch && !batch->submitted && batch->ops &&
++	    batch->ops->cancel_pair)
++		batch->ops->cancel_pair(batch, dst);
++}
++
+ int migrate_copy_add(struct migrate_copy_batch *batch, struct folio *dst,
+ 		     struct folio *src)
+ {
+@@ -116,7 +177,6 @@ void migrate_copy_submit(struct migrate_copy_batch *batch)
+ {
+ 	const struct migrate_copy_ops *ops = NULL;
+ 	unsigned int backend;
+-	unsigned long flags;
+ 	u64 start_ns;
+ 	int i, ret;
+ 
+@@ -124,13 +184,7 @@ void migrate_copy_submit(struct migrate_copy_batch *batch)
+ 		return;
+ 	backend = batch->mode & MIGRATE_COPY_BACKEND_MASK;
+ 	batch->submitted = true;
+-	if (backend && is_power_of_2(backend)) {
+-		spin_lock_irqsave(&copy_provider_lock, flags);
+-		ops = copy_providers[__ffs(backend)];
+-		if (ops && !try_module_get(ops->owner))
+-			ops = NULL;
+-		spin_unlock_irqrestore(&copy_provider_lock, flags);
+-	}
++	ops = batch->early_attempted ? batch->ops : migrate_copy_get(backend);
+ 
+ 	if (ops) {
+ 		batch->ops = ops;
+@@ -213,6 +267,7 @@ void migrate_copy_finish(struct migrate_copy_batch *batch)
+ 	batch->private = NULL;
+ 	batch->nr = 0;
+ 	batch->submitted = false;
++	batch->early_attempted = false;
+ }
+ 
+ void migrate_copy_release(struct migrate_copy_batch *batch)
+diff --git a/mm/migrate_profile.c b/mm/migrate_profile.c
+index 58cefd06ea0a4852c588047c750ce43abee3a2ff..ac610eeef931de2c8841f8b3043d29793f95d47d 100644
+--- a/mm/migrate_profile.c
++++ b/mm/migrate_profile.c
+@@ -154,6 +154,10 @@ static const struct profile_metric stages[MP_NR] = {
+ 	[MP_DSA_WAIT] = { "chunk_wait", "chunk" },
+ 	[MP_DSA_DMA_CLEANUP] = { "dma_cleanup", "chunk" },
+ 	[MP_DSA_OBSERVED_LATENCY] = { "observed_latency", "chunk" },
++	[MP_DSA_EARLY_PREPARE] = { "early_prepare", "call" },
++	[MP_DSA_DST_MAP] = { "dst_map", "page" },
++	[MP_DSA_SRC_MAP] = { "src_map", "page" },
++	[MP_DSA_DESCRIPTOR_RELEASE] = { "descriptor_release", "descriptor" },
+ };
+ 
+ static const struct profile_metric events[MPE_NR] = {

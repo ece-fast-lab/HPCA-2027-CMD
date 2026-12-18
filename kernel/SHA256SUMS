@@ -1,0 +1,17 @@
+f92b222c48878161ee20fb2bdf9ffd7b97f7063671c23f69c7dba4fae9ced3a5  ./README.md
+e21a87898adedffd0711022d1c663f978b3f9784702a9833e6b1eb4d45af7ea9  ./build-kernel.sh
+d872c5b29f444cbf38ba1129d11e75902298949541bb843fbe0f07f3162e7d92  ./linux-v6.11-e9c781706-release.patch
+3e4d13473d9163f81f52bb3e4e0e79db30d26fbebbf3df9b5bbfe866a0f2e159  ./patches/0001-migration-infrastructure.patch
+387c92a0963351b18427bdbd8d590f8df827bb3a8264ecf00a4ce971bc97acc2  ./patches/0002-split-phase-unmap.patch
+e6e1a1276baf924a09cc1db8c8edffc210c271eac64349bbf35f4b5d4cb45d5d  ./patches/0003-split-phase-remap-cpu.patch
+120ccd664ee72a95a8293a8f6d3deca502b2c8149aaee920b1b2755c270120c7  ./patches/0004-streaming-remap.patch
+55d299e426c0b51abb61ba104e7dd5ba391070574665a5aa2248f7fb96df9dec  ./patches/0005-legacy-slicing.patch
+999acb474a11be69cb708d48ddb0931c744ffd7401ab4f101c92d063d8a0a379  ./patches/0006-type2-copy.patch
+5ce116752a2c1f59677db94c42da059976b91776ca55d960327e0e8a3a97a78d  ./patches/0007-intel-dsa-copy.patch
+bf29cd05e5f3fe911e9e26af96639534f259d4522f956b22b62b51365a1e8314  ./patches/0008-dsa-early-preparation.patch
+62dfd75d4d2e8499d76f17accdd29dc5be9dc85b45487d1f4568f160587c8426  ./patches/0009-ucr-dsa-whole-batch.patch
+80fda678dde3fda160366b0cc6a107cb4f76089f230c4259ac8fc166d9982785  ./patches/0010-cxl-buffer-node.patch
+a3570f821ada77395b2d7294f385417a809a9515add186ffaec871566a5cd840  ./patches/0011-type2-ab.patch
+c5bc7d7bb7563b1ec9f6d75cc968de7619d9610d21a10b17468dc1f60f6f7b32  ./series
+6e452a5efd609b3c5c07d183d47ab7bc7f843fb0c39a181439804dd9f60d84d4  ./series.trees
+0348beb9ffa4349d78f3ec414a7c6d0a2524039ee19c765ab94867c936248372  ./spr4.config

@@ -1,0 +1,1015 @@
+Subject: [PATCH 07/11] intel dsa copy
+
+Register the Intel DSA provider and supply the work-queue setup tool.
+
+diff --git a/Documentation/admin-guide/mm/migration-offload-timing.rst b/Documentation/admin-guide/mm/migration-offload-timing.rst
+new file mode 100644
+index 0000000000000000000000000000000000000000..8ed2c5c80cc23d71259bfa936e47e6daff9a4cfa
+--- /dev/null
++++ b/Documentation/admin-guide/mm/migration-offload-timing.rst
+@@ -0,0 +1,169 @@
++Migration offload aggregate timing
++=================================
++
++The split-unmap copy pipeline exposes common timing stages for CPU (mode 80),
++CXL (mode 82), and DSA (mode 84). These modes retain the same migration policy
++and provider selection semantics. Timing does not configure an accelerator or
++start migration.
++
++Timestamp ownership and collection
++----------------------------------
++
++Start timestamps are function-local variables, or fields of the DSA chunk
++that owns an outstanding operation. They use ``ktime_get_ns()`` and survive
++rescheduling and migration to another CPU. Per-CPU storage contains only
++accumulated durations and counts. Short raw spinlock sections protect updates,
++snapshot copies, and resets; no accounting lock spans allocation, unmapping,
++DMA submission, polling, or remapping. Provider counters accumulate in the
++copy batch and merge when its resources are released.
++
++All durations are elapsed nanoseconds, including time when the migration task
++is descheduled. They are not task CPU time. Instrumentation itself has overhead;
++these changes have only been compiled, not benchmarked on hardware.
++
++Stop migration producers and wait for their outstanding work to drain before
++resetting or taking the final snapshot. A live snapshot is consistent within
++each CPU's accounting update, but is not a simultaneous global snapshot.
++Resetting while a migration is active can split a request across measurement
++windows. The existing benchmark stops DAMON before its final dump.
++
++Writing ``/proc/hppb_ctrl`` keeps its existing control behavior and resets the
++legacy and backend timing aggregates, without printing the previous window.
++Reading it triggers one timing dump at the beginning of the read sequence;
++the EOF read does not dump again. ``/proc/tpm_stat`` remains a separate timing
++interface for the transactional migration path.
++
++The cumulative activity counters in ``/proc/migrate_copy_stats`` are unchanged
++and are not reset by this timing control. Continue taking before/after activity
++snapshots to establish which copy engines executed work.
++
++Counter scope
++-------------
++
++Legacy ``offload_*`` names remain available, with corrected timestamp ownership.
++They cover mixed migration scopes and nested intervals. ``offload_all_cnt`` is
++successful base pages; ``offload_all_call_cnt`` is wrapper calls. The corrected
++``offload_unmap_loop`` covers all retries and finalization of one batch,
++including early exits. Historical values obtained with CPU-local starts are
++not repaired by parsing them again.
++
++New names are ``<backend>_<reason>_<stage>_accu`` and the matching ``_cnt``.
++The configured backend is ``cpu``, ``cxl``, or ``dsa``; the reason is ``damon``
++or ``m5``. Other migration reasons remain in the legacy counters. Backend
++labels identify the requested selection, not necessarily the engine that
++executed every copy. For example, ``dsa_damon_cpu_fallback_accu`` measures CPU
++recovery under DSA selection. The new backend activity events distinguish
++actual CPU/CXL/DSA copied pages. Unsupported folios are timed as ``skipped_move``
++and do not enter these provider page counters.
++
++The new complete stage coverage is for the copy-provider pipeline. Ordinary
++non-pipeline migration retains its legacy timings. All scopes are inclusive
++unless stated otherwise; do not sum nested stages into a migration total.
++
++================== ========================================================
++Stage              Scope and count denominator
++================== ========================================================
++batch              Whole migration batch, including allocation and cleanup;
++                   one batch-function invocation, not a DAMON policy call.
++unmap_prep         Per-folio preparation attempt. Without split-unmap mode,
++                   this includes the ordinary full-unmap invocation.
++unmap              Per-folio split-unmap finalization attempt.
++tlb_flush          One batched TLB flush call.
++prepare            One provider preparation attempt, including failure cleanup.
++                   CPU selection has no provider preparation call.
++submit             One provider submission call, or the whole synchronous CPU
++                   copy loop for CPU selection/pre-submission fallback.
++wait               One provider wait call per folio, including cached chunk
++                   checks and DMA cleanup; excludes subsequent CPU recovery.
++release            One provider release call, including any remaining drain.
++remap              One post-copy folio move attempt, including metadata, PTE
++                   restoration, LRU updates, unlocks and source completion.
++cpu_copy           CPU copy under CPU selection; count is attempted base pages.
++cpu_fallback       CPU recovery under hardware selection; attempted base pages.
++skipped_move       Ordinary migration of an unsupported/skipped folio; includes
++                   its copying and remapping. Count is folio attempts.
++cleanup            Batch cleanup of remaining folios; excludes provider release.
++================== ========================================================
++
++Provider submission may occur more than once in a sliced batch. Thus
++``submit_cnt`` and ``batch_cnt`` need not match. Error recovery and skipped-folio
++operations remain visible rather than being silently attributed to successful
++hardware copying. ``prepare_failures`` counts actual failed prepare calls;
++an absent provider instead contributes to ``fallback_batches``.
++
++DSA-specific stages
++-------------------
++
++================ ===========================================================
++Stage            Scope
++================ ===========================================================
++acquire          Request/work-queue selection attempt, including failed
++                 acquisition.
++reserve          Request initialization and descriptor reservation attempt.
++map_build        DMA mapping and child/BATCH descriptor construction attempt.
++prepare_cleanup  Rollback after a failed preparation attempt.
++submit_chunk     One attempt to submit a hardware chunk.
++chunk_wait       First status check through terminal completion observation
++                 and ``dma_rmb()`` for one submitted chunk. Includes
++                 descheduling.
++dma_cleanup      DMA unmapping and descriptor release for one retired chunk,
++                 including reserved chunks that were never submitted.
++observed_latency Submission start through software observation of a terminal
++                 completion, for one submitted chunk.
++================ ===========================================================
++
++The first four stages count calls; the last four count chunks. Later per-page
++waits for an already-consumed chunk do not increment chunk timing counts.
++With 512 eligible pages and 16-page chunks, a fully submitted request has 32
++chunks. Partial batches may have fewer chunks and a smaller final chunk.
++
++``submitted_chunks``/``submitted_pages``, ``completed_chunks``,
++``success_chunks``/``error_chunks``, ``ready_chunks``/``polled_chunks``, and
++``unsubmitted_chunks`` describe chunk outcomes. Ready means terminal status
++was present at the first check; polling means at least one check found it
++incomplete. ``copy_errors`` is a per-folio provider/CPU-copy error count, not a
++hardware chunk count. A failed provider copy followed by a failed CPU recovery
++can contribute two errors for one folio.
++
++DSA completion records have no hardware timestamp. ``observed_latency`` includes
++submission overhead, queueing, execution, and delayed observation while earlier
++folios are remapped. It is not pure hardware copy latency or exact overlap
++duration, and it overlaps other chunks and host stages. ``chunk_wait`` measures
++the completion delay exposed to the migration thread. It is nested inside
++``wait``, while the detailed preparation stages are nested inside ``prepare``.
++
++Dump format and parser
++----------------------
++
++Counters are summed across all possible CPUs, including CPUs that have gone
++offline. There are no ambiguous per-CPU labels. Only active backend/reason
++groups are emitted; their applicable zero counters are included. An absent
++group does not constitute a measured zero duration. An average with count zero
++is undefined.
++
++The version-2 frame uses one counter per indexed record::
++
++  MIGRATE_TIMING BEGIN version=2 snapshot=1 records=2 unit=ns
++  MIGRATE_TIMING DATA snapshot=1 record=0 backend=dsa reason=damon unit=ns count_unit=chunk dsa_damon_chunk_wait_accu: 123456
++  MIGRATE_TIMING DATA snapshot=1 record=1 backend=dsa reason=damon unit=count count_unit=chunk dsa_damon_chunk_wait_cnt: 32
++  MIGRATE_TIMING END version=2 snapshot=1 records=2
++
++Each real snapshot contains the legacy counters and all applicable counters
++for active groups. The dump mutex serializes frames and resets. There is no
++per-page printk. Snapshot IDs, record indices, and expected counts let the
++parser reject missing, duplicate, truncated, or mismatched records. An allocation
++failure emits an incomplete frame with an error, rather than allowing an old
++complete snapshot to be mistaken for the requested one.
++
++The SPR4 testing repository's ``testing_scripts/test_page_mig/parse_log.py``
++keeps its existing command-line interface and ``log_time.csv`` Name/Value
++output. It also writes ``log_time_timing.csv`` with units, scope and denominator,
++and ``log_time_snapshot.json`` with validation metadata. The old last-96-lines
++rule is used only for unframed legacy logs and is explicitly unvalidated.
++The newest versioned frame must be complete; a malformed newest frame must not
++silently fall back to an older valid frame. Frame validation establishes capture
++integrity, not independent hardware or timing correctness.
++
++The existing reset/workload/stop/proc-read/dmesg/parse workflow remains usable
++with this parser update. These changes do not enable per-batch trace events,
++install a kernel, or run workloads.
+diff --git a/drivers/dma/Kconfig b/drivers/dma/Kconfig
+index cc0a62c348616b6d5c1807d6ce574458a50ac1df..c047fab41f184dc1d24c938c81675bc910bc82ae 100644
+--- a/drivers/dma/Kconfig
++++ b/drivers/dma/Kconfig
+@@ -307,6 +307,19 @@ config INTEL_IDXD
+ 
+ 	  If unsure, say N.
+ 
++config INTEL_IDXD_MIGRATE
++	tristate "Intel DSA page migration copy backend"
++	depends on INTEL_IDXD && M5 && MIGRATION
++	default m
++	help
++	  Provide native DSA batched copies for the M5 page migration pipeline.
++	  Configure dedicated kernel work queues with driver_name "migrate".
++	  The driver polls individual completion chunks so migration can remap
++	  finished pages while later copies remain in flight. Without an available
++	  queue or descriptor resources, migration falls back to CPU copies.
++
++	  The module is called idxd_migrate.
++
+ config INTEL_IDXD_COMPAT
+ 	bool "Legacy behavior for idxd driver"
+ 	depends on PCI && X86_64
+diff --git a/drivers/dma/idxd/Makefile b/drivers/dma/idxd/Makefile
+index 2b4a0d406e1e713556e9b166f0a09098e9374ea1..e9c426365d6cf9e34b33d41f2d1e4cbda0256de1 100644
+--- a/drivers/dma/idxd/Makefile
++++ b/drivers/dma/idxd/Makefile
+@@ -10,3 +10,6 @@ idxd-$(CONFIG_INTEL_IDXD_PERFMON) += perfmon.o
+ 
+ obj-$(CONFIG_INTEL_IDXD_COMPAT) += idxd_compat.o
+ idxd_compat-y := compat.o
++
++obj-$(CONFIG_INTEL_IDXD_MIGRATE) += idxd_migrate.o
++idxd_migrate-y := migrate.o
+diff --git a/drivers/dma/idxd/migrate.c b/drivers/dma/idxd/migrate.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d95c355a2662f9694ea6e176a515543b58b55ba6
+--- /dev/null
++++ b/drivers/dma/idxd/migrate.c
+@@ -0,0 +1,538 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Native DSA copy backend for the split-unmap migration pipeline. */
++#include <linux/dma-mapping.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/migrate_copy.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/numa.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++
++#include "idxd.h"
++
++#define MIGRATE_REQUESTS_PER_WQ 4
++#define MIGRATE_MAX_CHUNK_PAGES 128
++#define MIGRATE_STALL_TIMEOUT (5 * HZ)
++#define MIGRATE_DESCS_SIZE \
++	(MIGRATE_COPY_MAX_PAIRS * sizeof(struct dsa_hw_desc))
++#define MIGRATE_COMPS_SIZE \
++	(MIGRATE_COPY_MAX_PAIRS * sizeof(struct dsa_completion_record))
++
++static unsigned int chunk_pages = 16;
++module_param(chunk_pages, uint, 0444);
++MODULE_PARM_DESC(chunk_pages, "Pages per completion chunk (1-128, default 16)");
++
++struct migrate_dsa_wq;
++
++struct migrate_dsa_map {
++	dma_addr_t src;
++	dma_addr_t dst;
++	bool mapped;
++};
++
++struct migrate_dsa_chunk {
++	struct idxd_desc *desc;
++	unsigned int first;
++	unsigned int nr;
++	u64 submit_start_ns;
++	int result;
++	bool submitted;
++	bool done;
++};
++
++struct migrate_dsa_request {
++	struct migrate_dsa_wq *mwq;
++	struct dsa_hw_desc *descs;
++	dma_addr_t descs_dma;
++	struct dsa_completion_record *comps;
++	dma_addr_t comps_dma;
++	struct migrate_dsa_map maps[MIGRATE_COPY_MAX_PAIRS];
++	struct migrate_dsa_chunk chunks[MIGRATE_COPY_MAX_PAIRS];
++	u16 pair_chunk[MIGRATE_COPY_MAX_PAIRS];
++	unsigned int nr;
++	unsigned int nr_chunks;
++	bool busy;
++};
++
++struct migrate_dsa_wq {
++	struct list_head list;
++	struct idxd_wq *wq;
++	struct migrate_dsa_request *requests;
++	wait_queue_head_t idle;
++	atomic_t active;
++	bool stalled;
++};
++
++static LIST_HEAD(migrate_dsa_wqs);
++static DEFINE_MUTEX(migrate_dsa_lock);
++
++static struct device *migrate_dsa_dev(struct migrate_dsa_request *req)
++{
++	return &req->mwq->wq->idxd->pdev->dev;
++}
++
++/* The list lock protects removal, stalled and request-slot ownership. */
++static struct migrate_dsa_request *migrate_dsa_get(int nid)
++{
++	struct migrate_dsa_request *best = NULL;
++	struct migrate_dsa_wq *mwq;
++	int best_distance = INT_MAX;
++
++	if (!mutex_trylock(&migrate_dsa_lock))
++		return NULL;
++
++	list_for_each_entry(mwq, &migrate_dsa_wqs, list) {
++		int local = dev_to_node(&mwq->wq->idxd->pdev->dev);
++		int distance = local == NUMA_NO_NODE ? INT_MAX - 1 :
++			node_distance(nid, local);
++		unsigned int i;
++
++		if (mwq->stalled || distance >= best_distance)
++			continue;
++		for (i = 0; i < MIGRATE_REQUESTS_PER_WQ; i++) {
++			if (mwq->requests[i].busy)
++				continue;
++			best = &mwq->requests[i];
++			best_distance = distance;
++			break;
++		}
++	}
++	if (best) {
++		best->busy = true;
++		atomic_inc(&best->mwq->active);
++	}
++	mutex_unlock(&migrate_dsa_lock);
++	return best;
++}
++
++static void migrate_dsa_put(struct migrate_dsa_request *req)
++{
++	struct migrate_dsa_wq *mwq = req->mwq;
++
++	mutex_lock(&migrate_dsa_lock);
++	req->busy = false;
++	if (atomic_dec_and_test(&mwq->active))
++		wake_up_all(&mwq->idle);
++	mutex_unlock(&migrate_dsa_lock);
++}
++
++static void migrate_dsa_unmap(struct migrate_dsa_request *req,
++			      unsigned int index)
++{
++	struct migrate_dsa_map *map = &req->maps[index];
++	struct device *dev = migrate_dsa_dev(req);
++
++	if (!map->mapped)
++		return;
++	dma_unmap_page(dev, map->src, PAGE_SIZE, DMA_TO_DEVICE);
++	dma_unmap_page(dev, map->dst, PAGE_SIZE, DMA_FROM_DEVICE);
++	map->mapped = false;
++}
++
++static int migrate_dsa_prepare(struct migrate_copy_batch *batch)
++{
++	struct migrate_profile *profile = &batch->profile;
++	struct migrate_dsa_request *req;
++	struct idxd_wq *wq;
++	struct device *dev;
++	unsigned int i;
++	enum migrate_profile_stage stage;
++	u64 start_ns;
++	int ret = -ENOMEM;
++
++	if (!batch->nr || batch->nr > MIGRATE_COPY_MAX_PAIRS)
++		return -EINVAL;
++	/* The migration caller additionally restricts the promotion topology. */
++	for (i = 0; i < batch->nr; i++) {
++		if (folio_order(batch->pairs[i].src) ||
++		    folio_order(batch->pairs[i].dst) ||
++		    !folio_test_anon(batch->pairs[i].src))
++			return -EOPNOTSUPP;
++	}
++
++	start_ns = ktime_get_ns();
++	req = migrate_dsa_get(folio_nid(batch->pairs[0].dst));
++	migrate_profile_add(profile, MP_DSA_ACQUIRE,
++			    ktime_get_ns() - start_ns, 1);
++	if (!req)
++		return -EBUSY;
++	/* Include request initialization in descriptor reservation overhead. */
++	stage = MP_DSA_RESERVE;
++	start_ns = ktime_get_ns();
++	wq = req->mwq->wq;
++	dev = migrate_dsa_dev(req);
++	req->nr = batch->nr;
++	req->nr_chunks = DIV_ROUND_UP(req->nr, chunk_pages);
++	memset(req->maps, 0, sizeof(req->maps));
++	memset(req->chunks, 0, sizeof(req->chunks));
++	memset(req->descs, 0, MIGRATE_DESCS_SIZE);
++	memset(req->comps, 0, MIGRATE_COMPS_SIZE);
++
++	/* Reserve every queue entry before issuing any DMA. */
++	for (i = 0; i < req->nr_chunks; i++) {
++		struct migrate_dsa_chunk *chunk = &req->chunks[i];
++		struct idxd_desc *desc = idxd_alloc_desc(wq, IDXD_OP_NONBLOCK);
++
++		if (IS_ERR(desc)) {
++			ret = PTR_ERR(desc);
++			goto fail;
++		}
++		chunk->desc = desc;
++		chunk->first = i * chunk_pages;
++		chunk->nr = min(chunk_pages, req->nr - chunk->first);
++		chunk->result = -EIO;
++	}
++	migrate_profile_add(profile, stage, ktime_get_ns() - start_ns, 1);
++
++	stage = MP_DSA_MAP_BUILD;
++	start_ns = ktime_get_ns();
++	for (i = 0; i < req->nr; i++) {
++		struct migrate_dsa_map *map = &req->maps[i];
++		struct dsa_hw_desc *hw = &req->descs[i];
++
++		map->src = dma_map_page(dev, &batch->pairs[i].src->page,
++				       0, PAGE_SIZE, DMA_TO_DEVICE);
++		if (dma_mapping_error(dev, map->src))
++			goto fail;
++		map->dst = dma_map_page(dev, &batch->pairs[i].dst->page,
++				       0, PAGE_SIZE, DMA_FROM_DEVICE);
++		if (dma_mapping_error(dev, map->dst)) {
++			dma_unmap_page(dev, map->src, PAGE_SIZE, DMA_TO_DEVICE);
++			goto fail;
++		}
++		map->mapped = true;
++		req->pair_chunk[i] = i / chunk_pages;
++		hw->opcode = DSA_OPCODE_MEMMOVE;
++		hw->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
++		hw->src_addr = map->src;
++		hw->dst_addr = map->dst;
++		hw->xfer_size = PAGE_SIZE;
++		hw->completion_addr = req->comps_dma + i * sizeof(*req->comps);
++		if (device_pasid_enabled(wq->idxd))
++			hw->pasid = wq->idxd->pasid;
++	}
++
++	for (i = 0; i < req->nr_chunks; i++) {
++		struct migrate_dsa_chunk *chunk = &req->chunks[i];
++		struct dsa_hw_desc *hw = chunk->desc->hw;
++
++		/* SPR BATCH needs at least two entries; submit a singleton directly. */
++		if (chunk->nr == 1) {
++			*hw = req->descs[chunk->first];
++		} else {
++			hw->opcode = DSA_OPCODE_BATCH;
++			hw->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
++			hw->desc_list_addr = req->descs_dma +
++				chunk->first * sizeof(*req->descs);
++			hw->desc_count = chunk->nr;
++		}
++		hw->completion_addr = chunk->desc->compl_dma;
++		/*
++		 * Keep all destination and completion TC selectors at zero. This
++		 * orders the batch completion after its children's writes even
++		 * on partial/error completion (DSA specification, section 3.9).
++		 */
++	}
++	migrate_profile_add(profile, stage, ktime_get_ns() - start_ns, 1);
++
++	batch->private = req;
++	return 0;
++
++fail:
++	migrate_profile_add(profile, stage, ktime_get_ns() - start_ns, 1);
++	start_ns = ktime_get_ns();
++	for (i = 0; i < req->nr; i++)
++		migrate_dsa_unmap(req, i);
++	for (i = 0; i < req->nr_chunks; i++) {
++		if (req->chunks[i].desc)
++			idxd_free_desc(wq, req->chunks[i].desc);
++	}
++	migrate_dsa_put(req);
++	migrate_profile_add(profile, MP_DSA_PREPARE_CLEANUP,
++			    ktime_get_ns() - start_ns, 1);
++	return ret;
++}
++
++static void migrate_dsa_submit(struct migrate_copy_batch *batch)
++{
++	struct migrate_dsa_request *req = batch->private;
++	unsigned int i;
++
++	for (i = 0; i < req->nr_chunks; i++) {
++		struct migrate_dsa_chunk *chunk = &req->chunks[i];
++		int ret;
++
++		chunk->submit_start_ns = ktime_get_ns();
++		ret = idxd_submit_desc(req->mwq->wq, chunk->desc);
++		migrate_profile_add(&batch->profile, MP_DSA_SUBMIT_CHUNK,
++				    ktime_get_ns() - chunk->submit_start_ns, 1);
++
++		if (ret) {
++			/* No RCI: idxd_submit_desc() has not freed the descriptor. */
++			chunk->result = ret;
++			break;
++		}
++		chunk->submitted = true;
++		migrate_profile_count(&batch->profile, MPE_DSA_SUBMITTED_CHUNKS, 1);
++		migrate_profile_count(&batch->profile, MPE_DSA_SUBMITTED_PAGES,
++				      chunk->nr);
++	}
++}
++
++static int migrate_dsa_wait_chunk(struct migrate_dsa_request *req,
++				  struct migrate_dsa_chunk *chunk,
++				  struct migrate_profile *profile)
++{
++	unsigned long deadline = jiffies + MIGRATE_STALL_TIMEOUT;
++	unsigned int i, spins = 0;
++	bool warned = false, polled = false;
++	u64 start_ns, observed_ns;
++	u8 status;
++
++	if (chunk->done)
++		return chunk->result;
++	if (!chunk->submitted) {
++		migrate_profile_count(profile, MPE_DSA_UNSUBMITTED_CHUNKS, 1);
++		goto unmap;
++	}
++
++	/* A chunk can be waited on for every child; measure its first wait only. */
++	start_ns = ktime_get_ns();
++	while (!(status = READ_ONCE(chunk->desc->completion->status))) {
++		polled = true;
++		cpu_relax();
++		if (++spins % 1024)
++			continue;
++		cond_resched();
++		if (!warned && time_after(jiffies, deadline)) {
++			mutex_lock(&migrate_dsa_lock);
++			req->mwq->stalled = true;
++			mutex_unlock(&migrate_dsa_lock);
++			dev_err(migrate_dsa_dev(req),
++				"migration copy stalled on wq %d; retaining DMA ownership and disabling new requests\n",
++				req->mwq->wq->id);
++			warned = true;
++		}
++	}
++	/* A terminal batch record covers all of its children, including errors. */
++	dma_rmb();
++	observed_ns = ktime_get_ns();
++	migrate_profile_add(profile, MP_DSA_WAIT, observed_ns - start_ns, 1);
++	/*
++	 * This includes queueing and delayed observation while the caller remaps
++	 * earlier chunks. The completion record has no hardware timestamp; this
++	 * is not device execution time and overlaps other chunks and remapping.
++	 */
++	migrate_profile_add(profile, MP_DSA_OBSERVED_LATENCY,
++			    observed_ns - chunk->submit_start_ns, 1);
++	migrate_profile_count(profile, MPE_DSA_COMPLETED_CHUNKS, 1);
++	migrate_profile_count(profile, polled ? MPE_DSA_POLLED_CHUNKS :
++			      MPE_DSA_READY_CHUNKS, 1);
++	chunk->result = DSA_COMP_STATUS(status) == DSA_COMP_SUCCESS ? 0 : -EIO;
++	migrate_profile_count(profile, chunk->result ? MPE_DSA_ERROR_CHUNKS :
++			      MPE_DSA_SUCCESS_CHUNKS, 1);
++	if (chunk->result)
++		dev_warn_ratelimited(migrate_dsa_dev(req),
++			"migration copy wq %d completed with DSA status %#x\n",
++			req->mwq->wq->id, status);
++
++unmap:
++	start_ns = ktime_get_ns();
++	/* The caller may free folios immediately after this function returns. */
++	for (i = chunk->first; i < chunk->first + chunk->nr; i++)
++		migrate_dsa_unmap(req, i);
++	idxd_free_desc(req->mwq->wq, chunk->desc);
++	chunk->desc = NULL;
++	chunk->done = true;
++	migrate_profile_add(profile, MP_DSA_DMA_CLEANUP,
++			    ktime_get_ns() - start_ns, 1);
++	return chunk->result;
++}
++
++static int migrate_dsa_wait(struct migrate_copy_batch *batch, unsigned int index)
++{
++	struct migrate_dsa_request *req = batch->private;
++
++	return migrate_dsa_wait_chunk(req, &req->chunks[req->pair_chunk[index]],
++				      &batch->profile);
++}
++
++static void migrate_dsa_release(struct migrate_copy_batch *batch)
++{
++	struct migrate_dsa_request *req = batch->private;
++	unsigned int i;
++
++	for (i = 0; i < req->nr_chunks; i++)
++		migrate_dsa_wait_chunk(req, &req->chunks[i], &batch->profile);
++	batch->private = NULL;
++	migrate_dsa_put(req);
++}
++
++static const struct migrate_copy_ops migrate_dsa_ops = {
++	.owner = THIS_MODULE,
++	.mask = MIGRATE_COPY_DSA,
++	.prepare = migrate_dsa_prepare,
++	.submit = migrate_dsa_submit,
++	.wait = migrate_dsa_wait,
++	.release = migrate_dsa_release,
++};
++
++static void migrate_dsa_free_requests(struct migrate_dsa_wq *mwq)
++{
++	struct device *dev = &mwq->wq->idxd->pdev->dev;
++	unsigned int i;
++
++	for (i = 0; i < MIGRATE_REQUESTS_PER_WQ; i++) {
++		struct migrate_dsa_request *req = &mwq->requests[i];
++
++		if (req->descs)
++			dma_free_coherent(dev, MIGRATE_DESCS_SIZE, req->descs,
++					  req->descs_dma);
++		if (req->comps)
++			dma_free_coherent(dev, MIGRATE_COMPS_SIZE, req->comps,
++					  req->comps_dma);
++	}
++	kvfree(mwq->requests);
++}
++
++static int migrate_dsa_probe(struct idxd_dev *idxd_dev)
++{
++	struct idxd_wq *wq = idxd_dev_to_wq(idxd_dev);
++	struct idxd_device *idxd = wq->idxd;
++	struct device *dev = &idxd_dev->conf_dev;
++	struct migrate_dsa_wq *mwq;
++	unsigned int i;
++	int ret;
++
++	if (idxd->state != IDXD_DEV_ENABLED || idxd->data->type != IDXD_TYPE_DSA)
++		return -ENODEV;
++
++	mutex_lock(&wq->wq_lock);
++	if (!idxd_wq_driver_name_match(wq, dev) || !wq_dedicated(wq) ||
++	    wq->type != IDXD_WQT_KERNEL ||
++	    wq->max_xfer_bytes < PAGE_SIZE ||
++	    wq->max_batch_size < max(chunk_pages, 2U) ||
++	    !test_bit(DSA_OPCODE_MEMMOVE, idxd->opcap_bmap) ||
++	    !test_bit(DSA_OPCODE_BATCH, idxd->opcap_bmap) ||
++	    (wq->opcap_bmap &&
++	     (!test_bit(DSA_OPCODE_MEMMOVE, wq->opcap_bmap) ||
++	      !test_bit(DSA_OPCODE_BATCH, wq->opcap_bmap)))) {
++		ret = -EOPNOTSUPP;
++		goto unlock;
++	}
++
++	mwq = kzalloc_node(sizeof(*mwq), GFP_KERNEL, dev_to_node(&idxd->pdev->dev));
++	if (!mwq) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	mwq->wq = wq;
++	init_waitqueue_head(&mwq->idle);
++	atomic_set(&mwq->active, 0);
++	mwq->requests = kvcalloc(MIGRATE_REQUESTS_PER_WQ,
++				 sizeof(*mwq->requests), GFP_KERNEL);
++	if (!mwq->requests) {
++		ret = -ENOMEM;
++		goto free_wq;
++	}
++	for (i = 0; i < MIGRATE_REQUESTS_PER_WQ; i++) {
++		struct migrate_dsa_request *req = &mwq->requests[i];
++
++		req->mwq = mwq;
++		req->descs = dma_alloc_coherent(&idxd->pdev->dev, MIGRATE_DESCS_SIZE,
++					       &req->descs_dma, GFP_KERNEL);
++		req->comps = dma_alloc_coherent(&idxd->pdev->dev, MIGRATE_COMPS_SIZE,
++					       &req->comps_dma, GFP_KERNEL);
++		if (!req->descs || !req->comps) {
++			ret = -ENOMEM;
++			goto free_requests;
++		}
++	}
++	wq->type = IDXD_WQT_KERNEL;
++	ret = idxd_drv_enable_wq(wq);
++	if (ret) {
++		wq->type = IDXD_WQT_NONE;
++		goto free_requests;
++	}
++	idxd_wq_set_private(wq, mwq);
++	mutex_lock(&migrate_dsa_lock);
++	list_add_tail(&mwq->list, &migrate_dsa_wqs);
++	mutex_unlock(&migrate_dsa_lock);
++	idxd->cmd_status = 0;
++	mutex_unlock(&wq->wq_lock);
++	return 0;
++
++free_requests:
++	migrate_dsa_free_requests(mwq);
++free_wq:
++	kfree(mwq);
++unlock:
++	mutex_unlock(&wq->wq_lock);
++	return ret;
++}
++
++static void migrate_dsa_remove(struct idxd_dev *idxd_dev)
++{
++	struct idxd_wq *wq = idxd_dev_to_wq(idxd_dev);
++	struct migrate_dsa_wq *mwq = idxd_wq_get_private(wq);
++
++	mutex_lock(&migrate_dsa_lock);
++	list_del(&mwq->list);
++	mutex_unlock(&migrate_dsa_lock);
++	/* Keep the portal, descriptors and mappings alive through the last user. */
++	wait_event(mwq->idle, !atomic_read(&mwq->active));
++	/* Synchronize with the final put's wake-up before freeing its waitqueue. */
++	mutex_lock(&migrate_dsa_lock);
++	mutex_unlock(&migrate_dsa_lock);
++
++	mutex_lock(&wq->wq_lock);
++	__idxd_wq_quiesce(wq);
++	idxd_drv_disable_wq(wq);
++	idxd_wq_set_private(wq, NULL);
++	mutex_unlock(&wq->wq_lock);
++	migrate_dsa_free_requests(mwq);
++	kfree(mwq);
++}
++
++static enum idxd_dev_type migrate_dsa_types[] = {
++	IDXD_DEV_WQ,
++	IDXD_DEV_NONE,
++};
++
++static struct idxd_device_driver migrate_dsa_driver = {
++	.probe = migrate_dsa_probe,
++	.remove = migrate_dsa_remove,
++	.name = "migrate",
++	.type = migrate_dsa_types,
++};
++
++static int __init migrate_dsa_init(void)
++{
++	int ret;
++
++	if (!chunk_pages || chunk_pages > MIGRATE_MAX_CHUNK_PAGES)
++		return -EINVAL;
++	ret = idxd_driver_register(&migrate_dsa_driver);
++	if (ret)
++		return ret;
++	ret = migrate_copy_register(&migrate_dsa_ops);
++	if (ret)
++		idxd_driver_unregister(&migrate_dsa_driver);
++	return ret;
++}
++
++static void __exit migrate_dsa_exit(void)
++{
++	migrate_copy_unregister(&migrate_dsa_ops);
++	idxd_driver_unregister(&migrate_dsa_driver);
++}
++
++module_init(migrate_dsa_init);
++module_exit(migrate_dsa_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("Intel DSA page migration copy backend");
++MODULE_IMPORT_NS(IDXD);
++MODULE_ALIAS_IDXD_DEVICE(2); /* IDXD_DEV_WQ */
+diff --git a/tools/dsa/setup-migration.sh b/tools/dsa/setup-migration.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..3be25778a62c6c191f37d845299c694b7fef54c4
+--- /dev/null
++++ b/tools/dsa/setup-migration.sh
+@@ -0,0 +1,251 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0
++# Configure unused IDXD resources for the kernel migration copy provider.
++set -euo pipefail
++shopt -s nullglob
++
++sysfs=/sys/bus/dsa/devices
++apply=0
++list_only=0
++chunk_pages=16
++wq_size=0
++devices=()
++declare -A planned_wq planned_group planned_engines
++
++usage()
++{
++	cat <<'EOF'
++Usage: setup-migration.sh --list
++       setup-migration.sh --device dsaN [--device dsaM ...] [options]
++
++Options:
++  --list             Show discovered DSA devices, locality and queue state.
++  --device NAME      Explicitly select a device; may be repeated.
++  --chunk-pages N    Match idxd_migrate.chunk_pages (1..128; default 16).
++  --wq-size N        Queue entries (default ceil(512 / chunk-pages)).
++  --apply            Configure and enable the selected resources as root.
++  --help             Show this help.
++
++Without --apply, print the configuration commands without executing them.
++Each device must be disabled and have no clients or enabled work queues.
++Use one unused queue, one unused group and all currently unassigned engines;
++leave existing disabled configurations intact. No device or queue is disabled.
++Load idxd_migrate with the matching chunk_pages value before using --apply.
++EOF
++}
++
++die()
++{
++	printf 'setup-migration: %s\n' "$*" >&2
++	exit 1
++}
++
++read_attr()
++{
++	local value
++	[[ -r $1 ]] || die "cannot read $1 (load idxd and check this kernel's sysfs ABI)"
++	IFS= read -r value < "$1" || [[ -n $value ]]
++	printf '%s' "$value"
++}
++
++read_uint()
++{
++	local value
++	value=$(read_attr "$1")
++	[[ $value =~ ^[0-9]+$ ]] || die "invalid numeric attribute $1: $value"
++	printf '%s' "$((10#$value))"
++}
++
++positive_arg()
++{
++	[[ $2 =~ ^[0-9]+$ && ${#2} -le 6 ]] || die "$1 needs a positive integer"
++	((10#$2 > 0)) || die "$1 must be positive"
++}
++
++while (($#)); do
++	case $1 in
++	--list) list_only=1; shift ;;
++	--apply) apply=1; shift ;;
++	--device)
++		(($# >= 2)) || die "--device needs a device name"
++		[[ $2 =~ ^dsa[0-9]+$ ]] || die "invalid DSA device name: $2"
++		for device in "${devices[@]}"; do
++			[[ $device != "$2" ]] || die "duplicate device: $2"
++		done
++		devices+=("$2")
++		shift 2
++		;;
++	--chunk-pages|--wq-size)
++		(($# >= 2)) || die "$1 needs a value"
++		positive_arg "$1" "$2"
++		if [[ $1 == --chunk-pages ]]; then
++			chunk_pages=$((10#$2))
++		else
++			wq_size=$((10#$2))
++		fi
++		shift 2
++		;;
++	--help|-h) usage; exit 0 ;;
++	*) die "unknown option: $1" ;;
++	esac
++done
++
++((chunk_pages <= 128)) || die "--chunk-pages must be in 1..128"
++minimum_size=$(((512 + chunk_pages - 1) / chunk_pages))
++((wq_size)) || wq_size=$minimum_size
++((wq_size >= minimum_size)) ||
++	die "--wq-size must be at least $minimum_size for 512 pages at chunk_pages=$chunk_pages"
++# IDXD requires a batch limit of at least two, even for MEMMOVE-only chunks.
++max_batch_size=2
++while ((max_batch_size < chunk_pages)); do
++	max_batch_size=$((max_batch_size * 2))
++done
++
++list_devices()
++{
++	local path device id queue
++	local found=0
++	printf '%-9s %-8s %-12s %-8s %-9s\n' DEVICE NUMA STATE CLIENTS CAPACITY
++	for path in "$sysfs"/dsa[0-9]*; do
++		device=${path##*/}
++		[[ $device =~ ^dsa[0-9]+$ ]] || continue
++		found=1
++		id=${device#dsa}
++		printf '%-9s %-8s %-12s %-8s %-9s\n' "$device" \
++			"$(read_attr "$path/numa_node")" "$(read_attr "$path/state")" \
++			"$(read_attr "$path/clients")" "$(read_attr "$path/max_work_queues_size")"
++		for queue in "$sysfs"/wq"$id".*; do
++			printf '  %-12s state=%s clients=%s group=%s size=%s driver=%s\n' \
++				"${queue##*/}" "$(read_attr "$queue/state")" \
++				"$(read_attr "$queue/clients")" "$(read_attr "$queue/group_id")" \
++				"$(read_attr "$queue/size")" "$(read_attr "$queue/driver_name")"
++		done
++	done
++	((found)) || printf 'No DSA devices found under %s; load idxd on the target host.\n' "$sysfs"
++}
++
++if ((list_only)); then
++	((!apply && ${#devices[@]} == 0)) || die "use --list separately from configuration"
++	list_devices
++	exit 0
++fi
++((${#devices[@]})) || { usage; die "select devices explicitly with --device, or use --list"; }
++
++check_inactive()
++{
++	local device=$1 path id queue state
++	path=$sysfs/$device
++	id=${device#dsa}
++	[[ -d $path ]] || die "$device does not exist; inspect --list first"
++	state=$(read_attr "$path/state")
++	[[ $state == disabled ]] || die "$device is $state; refusing to reconfigure it"
++	[[ $(read_uint "$path/clients") == 0 ]] || die "$device has active clients"
++	[[ $(read_uint "$path/configurable") == 1 ]] || die "$device is not configurable"
++	for queue in "$sysfs"/wq"$id".*; do
++		state=$(read_attr "$queue/state")
++		[[ $state == disabled ]] || die "${queue##*/} is $state; refusing to reconfigure $device"
++		[[ $(read_uint "$queue/clients") == 0 ]] || die "${queue##*/} has active clients"
++		[[ ! -L $queue/driver ]] || die "${queue##*/} is already bound to a driver"
++	done
++}
++
++plan_device()
++{
++	local device=$1 id queue group engine group_id path
++	local chosen_queue= chosen_group= engines= used_size=0 queue_size
++	local -A used_groups=()
++	id=${device#dsa}
++	path=$sysfs/$device
++	check_inactive "$device"
++	(( $(read_uint "$path/max_transfer_size") >= 4096 )) ||
++		die "$device cannot transfer 4096 bytes"
++	(( $(read_uint "$path/max_batch_size") >= max_batch_size )) ||
++		die "$device cannot support chunk_pages=$chunk_pages"
++	for queue in "$sysfs"/wq"$id".*; do
++		group_id=$(read_attr "$queue/group_id")
++		queue_size=$(read_uint "$queue/size")
++		used_size=$((used_size + queue_size))
++		if [[ $group_id != -1 ]]; then
++			used_groups["$group_id"]=1
++		elif [[ -z $chosen_queue && $queue_size == 0 &&
++			-z $(read_attr "$queue/name") && -z $(read_attr "$queue/driver_name") ]]; then
++			chosen_queue=${queue##*/}
++		fi
++	done
++	[[ -n $chosen_queue ]] || die "$device has no unused, unnamed work queue"
++	((used_size + wq_size <= $(read_uint "$path/max_work_queues_size"))) ||
++		die "$device lacks $wq_size free queue entries; existing queues consume $used_size"
++	for engine in "$sysfs"/engine"$id".*; do
++		group_id=$(read_attr "$engine/group_id")
++		if [[ $group_id == -1 ]]; then
++			engines+="${engine##*/} "
++		else
++			used_groups["$group_id"]=1
++		fi
++	done
++	[[ -n $engines ]] || die "$device has no unassigned engines"
++	for group in "$sysfs"/group"$id".*; do
++		group_id=${group##*.}
++		if [[ -z ${used_groups[$group_id]:-} ]]; then
++			chosen_group=$group_id
++			break
++		fi
++	done
++	[[ -n $chosen_group ]] || die "$device has no unused group"
++	planned_wq["$device"]=$chosen_queue
++	planned_group["$device"]=$chosen_group
++	planned_engines["$device"]=$engines
++}
++
++# Validate every selected device before making any configuration changes.
++for device in "${devices[@]}"; do
++	plan_device "$device"
++done
++if ((apply)); then
++	((EUID == 0)) || die "--apply requires root"
++	command -v accel-config >/dev/null || die "accel-config is not installed"
++	[[ -d /sys/bus/dsa/drivers/migrate ]] || die "load idxd_migrate before --apply"
++	loaded_chunk=$(read_uint /sys/module/idxd_migrate/parameters/chunk_pages)
++	((loaded_chunk == chunk_pages)) ||
++		die "idxd_migrate uses chunk_pages=$loaded_chunk; pass the matching --chunk-pages value"
++else
++	printf 'Dry run: configuration commands below are not executed.\n'
++fi
++
++run()
++{
++	printf '  '
++	printf '%q ' "$@"
++	printf '\n'
++	if ((apply)); then
++		"$@" || die "command failed; partial configuration is retained for inspection (no automatic disabling)"
++	fi
++}
++
++for device in "${devices[@]}"; do
++	# Recheck availability immediately before this device's configuration.
++	old_wq=${planned_wq[$device]}
++	old_group=${planned_group[$device]}
++	old_engines=${planned_engines[$device]}
++	plan_device "$device"
++	[[ ${planned_wq[$device]} == "$old_wq" && ${planned_group[$device]} == "$old_group" &&
++		${planned_engines[$device]} == "$old_engines" ]] ||
++		die "$device resources changed during planning; rerun after other configuration activity stops"
++	printf '%s: NUMA node %s, %s, group %s, %s entries, chunk_pages=%s\n' \
++		"$device" "$(read_attr "$sysfs/$device/numa_node")" "$old_wq" "$old_group" "$wq_size" "$chunk_pages"
++	read -r -a engines <<< "$old_engines"
++	for engine in "${engines[@]}"; do
++		run accel-config config-engine "$device/$engine" "--group-id=$old_group"
++	done
++	run accel-config config-wq "$device/$old_wq" "--group-id=$old_group" \
++		--mode=dedicated --type=kernel --driver-name=migrate \
++		"--name=migrate-$device" "--wq-size=$wq_size" --priority=10 \
++		--block-on-fault=0 "--max-batch-size=$max_batch_size" --max-transfer-size=4096
++	run accel-config enable-device "$device"
++	run accel-config enable-wq "$device/$old_wq"
++	if ((apply)); then
++		[[ $(read_attr "$sysfs/$old_wq/state") == enabled ]] || die "$old_wq did not become enabled"
++		[[ $(readlink -f "$sysfs/$old_wq/driver") == /sys/bus/dsa/drivers/migrate ]] ||
++			die "$old_wq did not bind to the migrate driver"
++	fi
++done
